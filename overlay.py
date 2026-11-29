@@ -3304,6 +3304,7 @@ def main() -> int:
     def _finish(recorded: Session) -> None:
         key = _load_config().get("api_key", "").strip()
         holder["dir"] = recorded.dir
+        text = recorded.read_text()
         _log(f"对账 草稿 {state.get('drafts', 0)} 条 / 定稿 {len([l for l in text.splitlines() if l.strip()])} 行")
         try:
             _gl = _active_glossary(_load_config())
@@ -3323,7 +3324,6 @@ def main() -> int:
             _log(f"术语命中 {len(_hit)}/{len(_terms)}：{', '.join(_hit[:12])}")
         except Exception:
             pass
-        text = recorded.read_text()
         holder["transcript"] = text
         if not key:
             win.set_status("记录已保存（没配 key，未生成总结）", "#fbbf24")
