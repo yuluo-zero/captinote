@@ -1,5 +1,6 @@
 {
   "model": "large-v3-turbo",
+  "asr_engine": "parakeet",
   "threads": 4,
   "device": null,
   "translator": "local",

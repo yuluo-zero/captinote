@@ -625,7 +625,7 @@ class DraftStreamer:
 
 class Recognizer:
     def __init__(self, model_name: str, threads: int, prompt: str,
-                 language: str | None = "en", engine: str = "whisper"):
+                 language: str | None = "en", engine: str = "parakeet"):
         self.model_name = model_name
         self.threads = threads
         self.prompt = prompt
@@ -638,7 +638,14 @@ class Recognizer:
         threading.Thread(target=self._load, daemon=True).start()
         threading.Thread(target=self._work, daemon=True).start()
 
+    @property
+    def ready(self) -> bool:
+        return self.model is not None or self.para is not None
+
     def _load(self):
+        if self.engine == "parakeet" and self.language not in ("en", None):
+            _log("非英语课程，自动使用 Whisper")
+            self.engine = "whisper"
         if self.engine == "parakeet":
             try:
                 import sherpa_onnx
@@ -696,9 +703,9 @@ class Recognizer:
                     st.accept_waveform(SR, audio)  # Parakeet 不用上下文，避免重复
                     self.para.decode_stream(st)
                     text = st.result.text.strip()
-                    if text:
+                    if text and self.on_text:
                         self.on_text(text)
-                        _log(f"ASR(par) ok {len(feed)/SR:.1f}s → {len(text)} 字")
+                        _log(f"ASR(par) ok {len(audio)/SR:.1f}s → {len(text)} 字")
                     continue
                 except Exception as exc:
                     _log(f"Parakeet 识别失败 {exc.__class__.__name__}")
@@ -1938,9 +1945,9 @@ class SettingsDialog(QDialog):
         f1.addRow("识别语言", self.cb_lang)
 
         self.cb_engine = QComboBox()
-        self.cb_engine.addItem("Whisper（有标点，推荐）", "whisper")
-        self.cb_engine.addItem("Parakeet（快约 3.5 倍，标点由翻译补）", "parakeet")
-        _eng = self._cfg.get("asr_engine", "whisper")
+        self.cb_engine.addItem("Parakeet（英语推荐，快 13 倍、自带标点）", "parakeet")
+        self.cb_engine.addItem("Whisper（支持多语言，延迟较高）", "whisper")
+        _eng = self._cfg.get("asr_engine", "parakeet")
         for _i in range(self.cb_engine.count()):
             if self.cb_engine.itemData(_i) == _eng:
                 self.cb_engine.setCurrentIndex(_i)
@@ -1965,7 +1972,7 @@ class SettingsDialog(QDialog):
                 self.cb_src.setCurrentIndex(_i)
         f1.addRow("音频来源", self.cb_src)
 
-        tip1 = QLabel("换模型或麦克风后要重启程序才生效；翻译方式和 key 保存即生效。")
+        tip1 = QLabel("换引擎、模型、语言或麦克风后要重启程序才生效；翻译方式和 key 保存即生效。")
         tip1.setWordWrap(True)
         tip1.setStyleSheet("color:#7b8798; font-size:12px;")
         f1.addRow("", tip1)
@@ -2100,7 +2107,7 @@ class SettingsDialog(QDialog):
         cfg["api_key"] = self.ed_key.text().strip()
         cfg["model"] = self.cb_model.currentData() or "large-v3-turbo"
         cfg["language"] = self.cb_lang.currentData()
-        cfg["asr_engine"] = self.cb_engine.currentData() or "whisper"
+        cfg["asr_engine"] = self.cb_engine.currentData() or "parakeet"
         cfg["device"] = self.cb_mic.currentData()
         cfg["audio_source"] = self.cb_src.currentData() or "mic"
         cfg["theme"] = "light" if self.cb_theme.currentIndex() == 1 else "dark"
@@ -3281,7 +3288,7 @@ def main() -> int:
     _cfg1 = _load_config()
     rec = Recognizer(_resolve_model(args.model), args.threads, args.prompt,
                      language=_cfg1.get("language", "en"),
-                     engine=_cfg1.get("asr_engine", "whisper"))
+                     engine=_cfg1.get("asr_engine", "parakeet"))
     if args.translator == "local":
         factory = lambda: LocalMarian()
     elif args.translator == "mymemory":
@@ -3355,9 +3362,11 @@ def main() -> int:
     rec.on_text = _asr_out
 
     def check_ready():
-        if state["loading"] and rec.model is not None:
+        if state["loading"] and rec.ready:
             state["loading"] = False
-            win.set_status(f"{args.model} · 监听中")
+            if not state.get("recording"):
+                label = "Parakeet" if rec.engine == "parakeet" else args.model
+                win.set_status(f"{label} · 监听中")
     timer = QTimer()
     timer.timeout.connect(check_ready)
     timer.start(500)
@@ -3396,8 +3405,8 @@ def main() -> int:
             else:
                 tr.reload(lambda: Translator())
 
-        if new.get("model") != old.get("model") or new.get("device") != old.get("device"):
-            if _ask(win, "需要重启", "识别模型或麦克风改了，要现在重启吗？", "现在重启", "稍后"):
+        if any(new.get(k) != old.get(k) for k in ("model", "device", "asr_engine", "language")):
+            if _ask(win, "需要重启", "识别设置或麦克风改了，要现在重启吗？", "现在重启", "稍后"):
                 win._save_geometry()
                 os.execl(sys.executable, sys.executable, *sys.argv)
 
@@ -3937,7 +3946,7 @@ def main() -> int:
             window_start = max(0.0, state["pos"] - feed_len)
             skip = max(0.0, state.get("emitted", 0.0) - window_start)
             rec.submit(piece, ctx, skip)
-            state["ctx"] = piece[-SR * 8:].copy()
+            state["ctx"] = piece[-SR * 3:].copy()
             state["emitted"] = state["pos"]
         ds = state.get("draft")
         if ds is not None:
@@ -4039,7 +4048,7 @@ def _feed_file(audio, on_audio, rec, tr, bridge, win):
     # 等模型加载 + 两个队列排空，最多 180 秒
     deadline = time.time() + 180
     while time.time() < deadline:
-        if rec.model is not None and rec.jobs.empty() and tr.jobs.empty():
+        if rec.ready and rec.jobs.empty() and tr.jobs.empty():
             time.sleep(2.0)
             break
         time.sleep(0.3)
