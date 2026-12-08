@@ -21,6 +21,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
@@ -1214,6 +1215,7 @@ class Overlay(QWidget):
         self.before_close = None
         self._speaking = False
         self._pulse_dim = False
+        self._last_draft: tuple[str, str] = ("", "")
         self._pulse_timer = QTimer(self)
         self._pulse_timer.timeout.connect(self._on_pulse)
 
@@ -1246,22 +1248,29 @@ class Overlay(QWidget):
         self.btnbox = QWidget(self.card)
         bhb = QHBoxLayout(self.btnbox)
         bhb.setContentsMargins(8, 0, 0, 0)
-        bhb.setSpacing(2)
+        bhb.setSpacing(4)
 
         self.btn_main = QPushButton("▶ 开始", self.btnbox)
         self.btn_main.setObjectName("main")
-        self.btn_main.setMinimumWidth(76)
-        self.btn_main.setFixedHeight(22)
+        self.btn_main.setMinimumWidth(78)
+        self.btn_main.setFixedHeight(24)
         self.btn_pause2 = QPushButton("暂停", self.btnbox)
         self.btn_pause2.setObjectName("tool")
-        self.btn_pause2.setFixedSize(42, 20)
-        self.btn_pause2.setCursor(Qt.PointingHandCursor)
+        self.btn_pause2.setFixedHeight(24)
+        self.btn_pause2.setMinimumWidth(42)
         self.btn_pause2.setVisible(False)
+        self.btn_hist = QPushButton("历史", self.btnbox)
+        self.btn_hist.setObjectName("tool")
+        self.btn_hist.setFixedHeight(24)
+        self.btn_hist.setMinimumWidth(42)
         self.btn_gear = QPushButton("设置", self.btnbox)
+        self.btn_gear.setObjectName("tool")
+        self.btn_gear.setFixedHeight(24)
+        self.btn_gear.setMinimumWidth(42)
         self.btn_close = QPushButton("✕", self.btnbox)
-        self.btn_gear.setFixedSize(42, 20)
-        self.btn_close.setFixedSize(24, 20)
-        for b in (self.btn_main, self.btn_pause2, self.btn_gear, self.btn_close):
+        self.btn_close.setObjectName("tool")
+        self.btn_close.setFixedSize(26, 24)
+        for b in (self.btn_main, self.btn_pause2, self.btn_hist, self.btn_gear, self.btn_close):
             b.setCursor(Qt.PointingHandCursor)
             bhb.addWidget(b)
         bar.addWidget(self.btnbox, 0)
@@ -1457,18 +1466,23 @@ class Overlay(QWidget):
                 color: {c['tool']};
                 background: transparent;
                 border: none;
-                font-size: 14px;
+                font-size: 12px;
+                padding: 0 7px;
+                border-radius: 6px;
             }}
-            #tool:hover {{ color: {c['zh']}; background: {c['hover']}; border-radius: 5px; }}
+            #tool:hover {{ color: {c['zh']}; background: {c['hover']}; border-radius: 6px; }}
             #main {{
                 color: #ffffff;
                 background: {c['primary']};
                 border: none;
-                border-radius: 11px;
+                border-radius: 12px;
                 font-size: 12px;
+                font-weight: 600;
                 padding: 0 12px;
             }}
             #main:hover {{ background: {c['primary_hover']}; }}
+            #main[running="true"] {{ background: #EF4444; }}
+            #main[running="true"]:hover {{ background: #DC2626; }}
             """
         )
         if getattr(self, "_shadow", None) is not None:
@@ -1482,6 +1496,8 @@ class Overlay(QWidget):
             lbl.setText(self._html(en, zh))
         if getattr(self, "_entries", None):
             self._refresh_depths()
+        if getattr(self, "_last_draft", ("", "")) != ("", "") and getattr(self, "draft", None) is not None and self.draft.isVisible():
+            self.set_draft(*self._last_draft)
 
     def set_theme(self, theme: str):
         self.theme = "light" if theme == "light" else "dark"
@@ -1500,8 +1516,12 @@ class Overlay(QWidget):
         if getattr(self, "fade", None) is None or getattr(self, "scroll", None) is None:
             return
         vp = self.scroll.viewport()
-        self.fade.setGeometry(0, 0, vp.width(), 30)
-        self.fade.raise_()
+        sb = self.scroll.verticalScrollBar()
+        show = sb.maximum() > 0 and vp.height() >= 70
+        self.fade.setVisible(show)
+        if show:
+            self.fade.setGeometry(0, 0, vp.width(), 18)
+            self.fade.raise_()
 
     # -- 位置记忆 -----------------------------------------------------------
     def _load_geometry(self):
@@ -1622,6 +1642,9 @@ class Overlay(QWidget):
     def set_running(self, running: bool):
         self._running = running
         self.btn_main.setText("■ 停止" if running else "▶ 开始")
+        self.btn_main.setProperty("running", running)
+        self.btn_main.style().unpolish(self.btn_main)
+        self.btn_main.style().polish(self.btn_main)
         self.btn_pause2.setVisible(running)
         if not running:
             self.btn_pause2.setText("暂停")
@@ -1707,11 +1730,13 @@ class Overlay(QWidget):
         for k, (lbl, en, zh) in enumerate(tail):
             lbl.setVisible(True)
             lbl.setText(self._html(en, zh, len(tail) - 1 - k))
+        QTimer.singleShot(90, self._place_fade)
 
     def set_draft(self, en: str = "", zh: str = ""):
         """正在说的那一句：一块固定高度区域，整块替换，说完升格成定稿。"""
         en = (en or "").strip()
         zh = (zh or "").strip() if getattr(self, "draft_zh", False) else ""
+        self._last_draft = (en, zh)
         if not en and not zh:
             self.draft.setText("")
             self.draft.setVisible(False)
@@ -1723,14 +1748,18 @@ class Overlay(QWidget):
             en = "…" + en[-lim_en:]
         if len(zh) > 44:
             zh = "…" + zh[-44:]
+        s = self.scale * self.font_scale
+        c = self._palette()
+        en_px = max(10, round(12.0 * s))
+        zh_px = max(12, round(15.0 * s))
         parts = []
         if en:
-            parts.append(f'<span style="font-size:12px;color:#9AA3B2">⋯ {html.escape(en)}</span>')
+            parts.append(f'<span style="font-size:{en_px}px;color:{c["draft"]}">⋯ {html.escape(en)}</span>')
         if zh:
-            parts.append(f'<span style="font-size:15px;color:#7C8598">⋯ {html.escape(zh)}</span>')
+            parts.append(f'<span style="font-size:{zh_px}px;color:{c["en"]}">⋯ {html.escape(zh)}</span>')
         self.draft.setText("<br>".join(parts))
         self.draft.setTextFormat(Qt.RichText)
-        self.draft.setFixedHeight(78 if zh else 40)   # 固定高，绝不撑大压住正文
+        self.draft.setFixedHeight(max(34, min(140, int(round((54 if zh else 28) * s)) + 16)))
         self.draft.setVisible(True)
 
     def show_text(self, orig: str, trans: str):
@@ -1759,10 +1788,13 @@ class Overlay(QWidget):
 
         if at_bottom:
             QTimer.singleShot(80, self._scroll_bottom)
+        else:
+            QTimer.singleShot(90, self._place_fade)
 
     def _scroll_bottom(self):
         sb = self.scroll.verticalScrollBar()
         sb.setValue(sb.maximum())
+        self._place_fade()
 
 
 # --------------------------------------------------------------------------- #
@@ -1805,7 +1837,7 @@ class SettingsDialog(QDialog):
 
     def __init__(self, parent, cfg: dict):
         super().__init__(parent)
-        self.setStyleSheet("""
+        self._light_qss = """
             QDialog { background: #FFFFFF; }
             QTabWidget::pane { border: 1px solid #E5E7EB; border-radius: 10px;
                                top: -1px; background: #FFFFFF; }
@@ -1813,19 +1845,21 @@ class SettingsDialog(QDialog):
                            color: #6B7280; font-size: 13px; }
             QTabBar::tab:selected { color: #111827; font-weight: 600;
                                     border-bottom: 2px solid #2563EB; }
-            QComboBox, QLineEdit { border: 1px solid #D1D5DB; border-radius: 8px;
-                                   padding: 6px 10px; background: #FFFFFF;
-                                   font-size: 13px; min-height: 20px; }
-            QComboBox:focus, QLineEdit:focus { border-color: #2563EB; }
-            QComboBox::drop-down { border: none; width: 22px; }
+            QLineEdit { border: 1px solid #D1D5DB; border-radius: 6px;
+                        padding: 4px 10px; background: #FFFFFF;
+                        font-size: 13px; min-height: 20px; }
+            QLineEdit:focus { border-color: #2563EB; }
+            QPlainTextEdit { border: 1px solid #D1D5DB; border-radius: 8px;
+                             padding: 6px 8px; background: #FFFFFF; font-size: 13px; }
             QLabel { color: #374151; font-size: 13px; }
             QCheckBox { color: #374151; font-size: 13px; }
-        """)
+        """
+        self.setStyleSheet(self._light_qss)
         self.setWindowTitle("课堂同传 · 设置")
         self.setWindowFlag(Qt.Tool, True)
         self.setMinimumSize(460, 320)
         self.setSizeGripEnabled(True)
-        self.resize(600, 560)
+        self.resize(580, 450)
         self._cfg = dict(cfg)
 
         lay = QVBoxLayout(self)
@@ -1851,7 +1885,21 @@ class SettingsDialog(QDialog):
         self.ed_key = QLineEdit(self._cfg.get("api_key", ""))
         self.ed_key.setEchoMode(QLineEdit.Password)
         self.ed_key.setPlaceholderText("sk-...（只有 DeepSeek 才用到，只存在本机 config.json）")
-        f1.addRow("API Key", self.ed_key)
+        self.btn_eye = QPushButton("显示")
+        self.btn_eye.setFixedWidth(52)
+
+        def _toggle_eye():
+            show = self.ed_key.echoMode() == QLineEdit.Password
+            self.ed_key.setEchoMode(QLineEdit.Normal if show else QLineEdit.Password)
+            self.btn_eye.setText("隐藏" if show else "显示")
+
+        self.btn_eye.clicked.connect(_toggle_eye)
+        key_row = QHBoxLayout()
+        key_row.setContentsMargins(0, 0, 0, 0)
+        key_row.setSpacing(6)
+        key_row.addWidget(self.ed_key, 1)
+        key_row.addWidget(self.btn_eye)
+        f1.addRow("API Key", key_row)
 
         def _key_changed(text: str):
             if text.strip() and self.TR_VALUES[self.cb_tr.currentIndex()] in ("mymemory", "local"):
@@ -1921,6 +1969,18 @@ class SettingsDialog(QDialog):
         tip1.setWordWrap(True)
         tip1.setStyleSheet("color:#7b8798; font-size:12px;")
         f1.addRow("", tip1)
+
+        def _sync_enabled():
+            self.cb_mic.setEnabled(self.cb_src.currentData() != "system")
+            is_ds = self.TR_VALUES[self.cb_tr.currentIndex()] == "deepseek"
+            self.ed_key.setPlaceholderText(
+                "sk-...（只存在本机 config.json）"
+                if is_ds else "当前方式无需 Key（填入将自动切为 DeepSeek）"
+            )
+
+        self.cb_tr.currentIndexChanged.connect(lambda _i: _sync_enabled())
+        self.cb_src.currentIndexChanged.connect(lambda _i: _sync_enabled())
+        _sync_enabled()
         tabs.addTab(p1, "识别与翻译")
 
         # ---------- 二、字幕外观 ----------
@@ -2015,7 +2075,13 @@ class SettingsDialog(QDialog):
         lay.addWidget(tabs, 1)
 
         bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        bb.button(QDialogButtonBox.Save).setText("保存")
+        b_save = bb.button(QDialogButtonBox.Save)
+        b_save.setText("保存")
+        b_save.setStyleSheet(
+            "QPushButton { background:#2563EB; color:#FFFFFF; border:none; "
+            "border-radius:8px; padding:6px 20px; font-weight:600; }"
+            "QPushButton:hover { background:#1D4ED8; }"
+        )
         bb.button(QDialogButtonBox.Cancel).setText("取消")
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -2026,7 +2092,7 @@ class SettingsDialog(QDialog):
         self._apply_theme()
 
     def _apply_theme(self):
-        self.setStyleSheet("" if self.cb_theme.currentIndex() == 1 else DARK_QSS)
+        self.setStyleSheet(self._light_qss if self.cb_theme.currentIndex() == 1 else DARK_QSS)
 
     def values(self) -> dict:
         cfg = dict(self._cfg)
@@ -2209,9 +2275,11 @@ class InlinePlayer(QWidget):
         self.back = QPushButton("−10s")
         self.fwd = QPushButton("+10s")
         self.slider = QSlider(Qt.Horizontal)
-        self.lab = QLabel("00:00 / 00:00")
+        self.lab = QLabel("加载录音中…")
         self.lab.setStyleSheet("color:#6B7280;font-size:12px;")
-        self.lab.setFixedWidth(96)
+        self.lab.setMinimumWidth(96)
+        for w in (self.btn, self.back, self.fwd, self.slider):
+            w.setEnabled(False)
 
         lay.addWidget(self.btn)
         lay.addWidget(self.back)
@@ -2255,6 +2323,8 @@ class InlinePlayer(QWidget):
             dur = len(self._data) / SR
             self.slider.setRange(0, max(1, int(dur * 1000)))
             self.lab.setText("00:00 / " + _fmt_time(dur))
+            for w in (self.btn, self.back, self.fwd, self.slider):
+                w.setEnabled(True)
         except Exception as exc:
             _log(f"内嵌回放加载失败 {exc.__class__.__name__}: {exc}")
             self.lab.setText("加载失败")
@@ -2332,7 +2402,7 @@ class HistoryDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("历史记录")
         self.setWindowFlags(self.windowFlags() | Qt.Tool)
-        self.resize(560, 460)
+        self.resize(600, 470)
         self._rows = []
 
         lay = QVBoxLayout(self)
@@ -2363,29 +2433,40 @@ class HistoryDialog(QDialog):
         self.btn_regen = QPushButton("重新生成纪要")
         self.btn_play = QPushButton("录音回放")
         self.btn_dir = QPushButton("打开文件夹")
+        self.btn_del = QPushButton("删除")
         self.btn_close = QPushButton("关闭")
-        for b in (self.btn_sum, self.btn_regen, self.btn_play, self.btn_dir, self.btn_close):
+        for b in (self.btn_sum, self.btn_regen, self.btn_play, self.btn_dir, self.btn_del, self.btn_close):
             b.setMinimumHeight(32)
             b.setStyleSheet("""
                 QPushButton { background:#FFFFFF; border:1px solid #D1D5DB;
                               border-radius:8px; padding:6px 14px; font-size:13px; }
                 QPushButton:hover { background:#F3F4F6; }
                 QPushButton:pressed { background:#E5E7EB; }
+                QPushButton:disabled { color:#9CA3AF; border-color:#E5E7EB; background:#F9FAFB; }
             """)
             row.addWidget(b)
-        self.btn_play.setStyleSheet("""
+        self.btn_sum.setStyleSheet("""
             QPushButton { background:#2563EB; color:#FFFFFF; border:none;
-                          border-radius:8px; padding:6px 16px; font-size:13px; }
+                          border-radius:8px; padding:6px 16px; font-size:13px; font-weight:600; }
             QPushButton:hover { background:#1D4ED8; }
+            QPushButton:disabled { background:#93C5FD; color:#FFFFFF; }
+        """)
+        self.btn_del.setStyleSheet("""
+            QPushButton { color:#DC2626; background:#FFFFFF; border:1px solid #FECACA;
+                          border-radius:8px; padding:6px 14px; font-size:13px; }
+            QPushButton:hover { background:#FEF2F2; }
+            QPushButton:disabled { color:#9CA3AF; border-color:#E5E7EB; background:#F9FAFB; }
         """)
         lay.addLayout(row)
 
         self.btn_close.clicked.connect(self.close)
         self.btn_dir.clicked.connect(self._open_dir)
+        self.btn_del.clicked.connect(self._delete)
         self.btn_play.clicked.connect(self._play)
         self.btn_sum.clicked.connect(self._summary)
         self.btn_regen.clicked.connect(self._regen)
         self.lst.itemDoubleClicked.connect(lambda _i: self._summary())
+        self.lst.currentRowChanged.connect(lambda _r: self._sync_buttons())
 
         try:
             if BRIDGE is not None:
@@ -2413,8 +2494,13 @@ class HistoryDialog(QDialog):
                 fp = os.path.join(d, f)
                 if os.path.exists(fp):
                     try:
-                        mb = os.path.getsize(fp) / 1048576
-                        dur = f"{mb*60/2.0:.0f} 分钟" if f.endswith("opus") else f"{mb*60/2.0:.0f} 分钟"
+                        sz = os.path.getsize(fp)
+                        if f.endswith("wav"):
+                            mins = (sz / (SR * 2)) / 60.0
+                            dur = "<1 分钟" if mins < 1 else f"{int(round(mins))} 分钟"
+                        else:
+                            mins = (sz / 1048576) / 0.33
+                            dur = "<1 分钟" if mins < 1 else f"约 {int(round(mins))} 分钟"
                     except Exception:
                         pass
                     break
@@ -2423,14 +2509,15 @@ class HistoryDialog(QDialog):
             item.setSizeHint(QSize(0, 62))
             self.lst.addItem(item)
             w = QWidget()
+            w.setStyleSheet("background:transparent; border-bottom:1px solid #F3F4F6;")
             vl = QVBoxLayout(w)
             vl.setContentsMargins(12, 8, 12, 8)
             vl.setSpacing(2)
             t = QLabel(name)
-            t.setStyleSheet("font-size:14px;font-weight:600;color:#111827;")
-            sub_txt = when + ("　·　已生成纪要" if has_sum else "　·　没有纪要")
+            t.setStyleSheet("font-size:14px;font-weight:600;color:#111827;border:none;")
+            sub_txt = when + (f"　·　{dur}" if dur else "") + ("　·　已生成纪要" if has_sum else "　·　没有纪要")
             sub = QLabel(sub_txt)
-            sub.setStyleSheet("font-size:12px;color:" + ("#059669" if has_sum else "#9CA3AF") + ";")
+            sub.setStyleSheet("font-size:12px;border:none;color:" + ("#059669" if has_sum else "#9CA3AF") + ";")
             vl.addWidget(t)
             vl.addWidget(sub)
             self.lst.setItemWidget(item, w)
@@ -2439,6 +2526,28 @@ class HistoryDialog(QDialog):
             self.lab_empty.show()
         else:
             self.lab_empty.hide()
+            self.lst.setCurrentRow(0)
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        has = self._cur() is not None
+        for b in (self.btn_sum, self.btn_regen, self.btn_play, self.btn_dir, self.btn_del):
+            b.setEnabled(has)
+
+    def _delete(self):
+        d = self._cur()
+        if not d:
+            return
+        name = os.path.basename(d)
+        if QMessageBox.question(
+            self, "删除记录", f"彻底删除「{name}」及其录音和纪要？"
+        ) != QMessageBox.Yes:
+            return
+        try:
+            shutil.rmtree(d)
+            self._refresh()
+        except Exception as exc:
+            QMessageBox.warning(self, "删除失败", f"无法删除：{exc.__class__.__name__}")
 
     def _cur(self):
         i = self.lst.currentRow()
@@ -2697,7 +2806,7 @@ class SummaryDialog(QDialog):
             QDialog { background: #FFFFFF; }
             QTabWidget::pane { border: 1px solid #E5E7EB; border-radius: 12px;
                                background: #FFFFFF; top: -1px; }
-            QTextBrowser { background: #FFFFFF; padding: 4px 2px; }
+            QTextBrowser { background: #FFFFFF; padding: 10px 14px; }
         """)
         self.setWindowTitle("本次总结")
         self.setWindowFlag(Qt.Tool, True)   # 不占任务栏，避免出现 pythonw 图标
@@ -2709,17 +2818,14 @@ class SummaryDialog(QDialog):
         lay.setSpacing(10)
 
         head = QLabel(title or "本次总结")
-        f = head.font()
-        f.setPointSize(13)
-        f.setBold(True)
-        head.setFont(f)
+        head.setStyleSheet("font-size:16px;font-weight:700;color:#111827;")
         head.setWordWrap(True)
         lay.addWidget(head)
 
         tabs = QTabWidget()
         self.vue = QTextBrowser()
-        self.vue.setStyleSheet("font-size:15px;")
-        self.vue.setMarkdown(body)
+        self.vue.setStyleSheet("font-size:14px;")
+        self.vue.setHtml(self._summary_html(body))
         self.vue.setOpenLinks(False)
         self.vue.anchorClicked.connect(self._play)
         tabs.addTab(self.vue, "纪要")
@@ -2739,14 +2845,22 @@ class SummaryDialog(QDialog):
         self.chat = QTextBrowser()
         self.chat.setVisible(False)
         self.chat.setFixedHeight(96)          # 固定小条，不跟布局抢空间
-        self.chat.setStyleSheet("font-size:13px;")
+        self.chat.setStyleSheet(
+            "background:#F9FAFB; border:1px solid #E5E7EB; "
+            "border-radius:8px; padding:4px 8px; font-size:13px;"
+        )
         lay.addWidget(self.chat)
 
         row2 = QHBoxLayout()
         self.qin = QLineEdit()
         self.qin.setPlaceholderText("就这次记录提问，例如：作业截止是哪天？")
         b_send = QPushButton("发送")
-        b_send.setFixedWidth(64)
+        b_send.setFixedWidth(68)
+        b_send.setStyleSheet(
+            "QPushButton { background:#2563EB; color:#FFFFFF; border:none; "
+            "border-radius:8px; padding:6px 14px; font-weight:600; }"
+            "QPushButton:hover { background:#1D4ED8; }"
+        )
         row2.addWidget(self.qin, 1)
         row2.addWidget(b_send)
         lay.addLayout(row2)
@@ -2761,18 +2875,19 @@ class SummaryDialog(QDialog):
         row.addStretch(1)
         b_copy = QPushButton("复制")
         b_terms = QPushButton("术语存进词表")
-        b_word = QPushButton("导出 Word")
-        b_pdf = QPushButton("导出 PDF")
+        b_export = QPushButton("导出 ▾")
+        m_export = QMenu(b_export)
+        m_export.addAction("导出 Word (.docx)", self._export_word)
+        m_export.addAction("导出 PDF (.pdf)", self._export_pdf)
+        b_export.setMenu(m_export)
         b_open = QPushButton("打开文件夹")
         b_close = QPushButton("关闭")
-        for b in (b_copy, b_terms, b_word, b_pdf, b_open, b_close):
+        for b in (b_copy, b_terms, b_export, b_open, b_close):
             row.addWidget(b)
         lay.addLayout(row)
 
         b_copy.clicked.connect(lambda: QApplication.clipboard().setText(body))
         b_terms.clicked.connect(self._save_terms)
-        b_word.clicked.connect(self._export_word)
-        b_pdf.clicked.connect(self._export_pdf)
         b_open.clicked.connect(lambda: os.startfile(folder))
         b_close.clicked.connect(self.accept)
 
@@ -2867,24 +2982,95 @@ class SummaryDialog(QDialog):
         self.chat.setVisible(True)
         self.chat.append(f"<b>已导出</b>：{html.escape(path)}<br>")
 
+    # ---------- 纪要 / 原文 HTML ----------
+    def _summary_html(self, md: str) -> str:
+        def _inline(s: str) -> str:
+            esc = html.escape(s)
+            esc = re.sub(
+                r"\[\*\*(.+?)\*\*\]\((play:\d+)\)",
+                r'<a href="\2" style="background:#EFF6FF;color:#1D4ED8;padding:2px 8px;'
+                r'border-radius:4px;text-decoration:none;font-weight:600;">▶ \1</a>',
+                esc,
+            )
+            esc = re.sub(
+                r"\[(.+?)\]\((play:\d+)\)",
+                r'<a href="\2" style="background:#EFF6FF;color:#1D4ED8;padding:2px 8px;'
+                r'border-radius:4px;text-decoration:none;font-weight:600;">▶ \1</a>',
+                esc,
+            )
+            esc = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", esc)
+            return esc
+
+        blocks: list[str] = []
+        in_list = False
+
+        def _close_list():
+            nonlocal in_list
+            if in_list:
+                blocks.append("</ul>")
+                in_list = False
+
+        for raw in (md or "").splitlines():
+            s = raw.strip()
+            if not s:
+                _close_list()
+                continue
+            if s.startswith("### "):
+                _close_list()
+                blocks.append(
+                    f'<h3 style="margin:16px 0 8px 0;font-size:15px;'
+                    f'font-weight:700;color:#111827;">{_inline(s[4:])}</h3>'
+                )
+            elif s.startswith("> "):
+                _close_list()
+                blocks.append(
+                    f'<div style="background:#F8FAFC;border-left:3px solid #2563EB;'
+                    f'padding:10px 14px;margin:4px 0 14px 0;color:#334155;'
+                    f'line-height:1.6;">{_inline(s[2:])}</div>'
+                )
+            elif s.startswith("- "):
+                if not in_list:
+                    blocks.append('<ul style="margin:4px 0 10px 0;padding-left:20px;">')
+                    in_list = True
+                blocks.append(f'<li style="margin:3px 0;line-height:1.6;">{_inline(s[2:])}</li>')
+            else:
+                _close_list()
+                blocks.append(f'<p style="margin:10px 0 4px 0;line-height:1.6;">{_inline(s)}</p>')
+        _close_list()
+        return (
+            '<div style="font-family:\'Microsoft YaHei UI\',\'Segoe UI\',sans-serif;'
+            'font-size:14px;color:#1F2937;line-height:1.65;">'
+            + "\n".join(blocks)
+            + "</div>"
+        )
+
     # ---------- 点击回放 ----------
     def _transcript_html(self, text: str) -> str:
         out = []
         for line in text.splitlines():
             s = line.rstrip()
             if not s:
-                out.append("<p></p>")
+                out.append("<p style='margin:4px 0;'></p>")
                 continue
             esc = html.escape(s)
 
             def _wrap(m):
-                return (f'<a href="play:{_mmss(m.group(1))}" style="text-decoration:none">'
-                        f'▶ [{m.group(1)}]</a>')
+                return (
+                    f'<a href="play:{_mmss(m.group(1))}" '
+                    f'style="background:#EFF6FF;color:#1D4ED8;padding:1px 6px;'
+                    f'border-radius:4px;text-decoration:none;font-weight:600;">'
+                    f'▶ {m.group(1)}</a>'
+                )
 
             esc = re.sub(r"\[(\d{1,2}:\d{2})\]", _wrap, esc)
             esc = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", esc)
-            out.append(f"<p>{esc}</p>")
-        return "\n".join(out)
+            out.append(f'<p style="margin:5px 0;line-height:1.6;">{esc}</p>')
+        return (
+            '<div style="font-family:\'Microsoft YaHei UI\',\'Segoe UI\',sans-serif;'
+            'font-size:14px;color:#1F2937;">'
+            + "\n".join(out)
+            + "</div>"
+        )
 
     def _play(self, url):
         try:
@@ -3216,6 +3402,7 @@ def main() -> int:
                 os.execl(sys.executable, sys.executable, *sys.argv)
 
     win.btn_gear.clicked.connect(open_settings)
+    win.btn_hist.clicked.connect(lambda: HistoryDialog(win).show())
 
     seg_holder = {"seg": Segmenter()}
     try:
