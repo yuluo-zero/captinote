@@ -384,7 +384,7 @@ class VadSegmenter:
         self.pend = np.zeros(0, dtype=np.float32)
         self.pre = np.zeros(0, dtype=np.float32)
         self.pre_n = SR * pre_roll_ms // 1000
-        self.silence_n = silence_ms
+        self.silence_n = SR * silence_ms // 1000
         self.max_n = SR * max_ms // 1000
         self.speaking = False
         self.seg: list[np.ndarray] = []
@@ -416,12 +416,13 @@ class VadSegmenter:
         self.pend = np.concatenate((self.pend, chunk))
         if len(self.pend) < SR // 5:  # 200 ms
             return None
+        block = self.pend
         self.pend = np.zeros(0, dtype=np.float32)
 
         prob = self._prob()
 
         if not self.speaking:
-            self.pre = np.concatenate((self.pre, chunk))[-self.pre_n:]
+            self.pre = np.concatenate((self.pre, block))[-self.pre_n:]
             if prob > 0.45:
                 self.speaking = True
                 self.seg = [self.pre.copy()]
@@ -429,9 +430,9 @@ class VadSegmenter:
                 self.silence = 0
             return None
 
-        self.seg.append(chunk)
-        self.seg_len += len(chunk)
-        self.silence = 0 if prob > 0.30 else self.silence + SR // 5
+        self.seg.append(block)
+        self.seg_len += len(block)
+        self.silence = 0 if prob > 0.30 else self.silence + len(block)
 
         if self.silence >= self.silence_n or self.seg_len >= self.max_n:
             # 短段快出字；上下文由滑动窗口补足，见 submit(ctx=...)
@@ -623,11 +624,11 @@ class DraftStreamer:
 
 class Recognizer:
     def __init__(self, model_name: str, threads: int, prompt: str,
-                 language: str = "en", engine: str = "whisper"):
+                 language: str | None = "en", engine: str = "whisper"):
         self.model_name = model_name
         self.threads = threads
         self.prompt = prompt
-        self.language = language or "en"
+        self.language = None if language is None else (language or "en")
         self.engine = engine
         self.para = None
         self.model: WhisperModel | None = None
@@ -1853,8 +1854,8 @@ class SettingsDialog(QDialog):
         f1.addRow("API Key", self.ed_key)
 
         def _key_changed(text: str):
-            if text.strip() and self.cb_tr.currentIndex() == 0:
-                self.cb_tr.setCurrentIndex(1)
+            if text.strip() and self.TR_VALUES[self.cb_tr.currentIndex()] in ("mymemory", "local"):
+                self.cb_tr.setCurrentIndex(self.TR_VALUES.index("deepseek"))
 
         self.ed_key.textChanged.connect(_key_changed)
 
@@ -2032,7 +2033,7 @@ class SettingsDialog(QDialog):
         cfg["translator"] = self.TR_VALUES[self.cb_tr.currentIndex()]
         cfg["api_key"] = self.ed_key.text().strip()
         cfg["model"] = self.cb_model.currentData() or "large-v3-turbo"
-        cfg["language"] = self.cb_lang.currentData() or "en"
+        cfg["language"] = self.cb_lang.currentData()
         cfg["asr_engine"] = self.cb_engine.currentData() or "whisper"
         cfg["device"] = self.cb_mic.currentData()
         cfg["audio_source"] = self.cb_src.currentData() or "mic"
@@ -2258,19 +2259,32 @@ class InlinePlayer(QWidget):
             _log(f"内嵌回放加载失败 {exc.__class__.__name__}: {exc}")
             self.lab.setText("加载失败")
 
+    def stop(self):
+        self._playing = False
+        try:
+            self.btn.setText("▶")
+        except Exception:
+            pass
+        try:
+            if self._stream is not None:
+                self._stream.stop()
+                self._stream.close()
+        except Exception:
+            pass
+        self._stream = None
+
+    def __del__(self):
+        self.stop()
+
+    def closeEvent(self, e):
+        self.stop()
+        super().closeEvent(e)
+
     def toggle(self):
         if self._data is None:
             return
         if self._playing:
-            self._playing = False
-            self.btn.setText("▶")
-            try:
-                if self._stream is not None:
-                    self._stream.stop()
-                    self._stream.close()
-            except Exception:
-                pass
-            self._stream = None
+            self.stop()
             return
         self._playing = True
         self.btn.setText("⏸")
@@ -2511,7 +2525,16 @@ class HistoryDialog(QDialog):
                 tx = f.read()
             if len(tx) > 120000:
                 tx = tx[:120000] + "\n\n……（原文过长，仅显示前 12 万字）"
-        SummaryDialog(self, os.path.basename(d), md, d, tx).show()
+        SummaryDialog(self, os.path.basename(d), md, d, tx,
+                      key=_load_config().get("api_key", "").strip()).show()
+
+    def closeEvent(self, e):
+        try:
+            if BRIDGE is not None:
+                BRIDGE.summary_done.disconnect(self._on_regen_done)
+        except Exception:
+            pass
+        super().closeEvent(e)
 
 
 class PlayerDialog(QDialog):
@@ -2554,8 +2577,8 @@ class PlayerDialog(QDialog):
         lay.addWidget(self.lab_time)
 
         self.btn_play.clicked.connect(self._toggle)
-        self.btn_back.clicked.connect(lambda: self._seek(self._pos - 10))
-        self.btn_fwd.clicked.connect(lambda: self._seek(self._pos + 10))
+        self.btn_back.clicked.connect(lambda: self._seek(self._pos / SR - 10))
+        self.btn_fwd.clicked.connect(lambda: self._seek(self._pos / SR + 10))
         self.slider.sliderMoved.connect(lambda v: self._seek(v / 1000.0))
 
         QTimer(self, timeout=self._tick).start(250)
@@ -2926,7 +2949,8 @@ class SummaryDialog(QDialog):
         if not q or self._busy:
             return
         if not self._key:
-            self.chat.append("**提示**：没有配置 API key，无法提问。\n")
+            self.chat.setVisible(True)
+            self.chat.append("<b>提示</b>：没有配置 API key，无法提问。<br>")
             return
         self.qin.clear()
         self._busy = True
@@ -2948,6 +2972,26 @@ class SummaryDialog(QDialog):
             return
         self._busy = False
         self.chat.append(f"<b>助教</b>：{html.escape(a)}<br>")
+
+    def _stop_player(self):
+        try:
+            if getattr(self, "player", None) is not None:
+                self.player.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_timer", None) is not None:
+                self._timer.stop()
+        except Exception:
+            pass
+
+    def closeEvent(self, e):
+        self._stop_player()
+        super().closeEvent(e)
+
+    def done(self, r):
+        self._stop_player()
+        super().done(r)
 
 
 def main() -> int:
@@ -3083,7 +3127,6 @@ def main() -> int:
         bridge.draft.emit(en, zh)
         if os.environ.get("DSH_DEBUG_DRAFT"):
             print(f"DRAFT: {en}\n   → {zh}", flush=True)
-        bridge.draft.emit(en, zh)
 
     draft_tr.on_text = _on_draft
 
@@ -3435,14 +3478,15 @@ def main() -> int:
                 pass
         if session is not None:
             session.close()
-            # 转码可能要几十秒，放后台，别卡住界面
-            threading.Thread(target=session.compress, daemon=True).start()
         if discard:
             if session is not None:
                 session.discard()
             session = None
             win.set_status("已丢弃这次录音", "#94a3b8")
             return
+        if session is not None:
+            # 转码可能要几十秒，放后台，别卡住界面
+            threading.Thread(target=session.compress, daemon=True).start()
         if session is not None and len(session.read_text()) > 80:
             _finish(session)
         else:
