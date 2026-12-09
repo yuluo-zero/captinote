@@ -38,6 +38,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, S
 from PySide6.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -59,6 +60,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QSystemTrayIcon,
     QTabWidget,
     QTextBrowser,
@@ -2011,55 +2013,202 @@ class SettingsDialog(QDialog):
     def __init__(self, parent, cfg: dict):
         super().__init__(parent)
         self._light_qss = """
-            QDialog { background: #FFFFFF; }
-            QTabWidget::pane { border: 1px solid #E5E7EB; border-radius: 10px;
-                               top: -1px; background: #FFFFFF; }
-            QTabBar::tab { background: transparent; padding: 8px 18px;
-                           color: #6B7280; font-size: 13px; }
-            QTabBar::tab:selected { color: #111827; font-weight: 600;
-                                    border-bottom: 2px solid #2563EB; }
-            QLineEdit { border: 1px solid #D1D5DB; border-radius: 6px;
-                        padding: 4px 10px; background: #FFFFFF;
-                        font-size: 13px; min-height: 20px; }
+            QDialog { background: #F5F7FA; }
+            #sidebar { background: #FFFFFF; border-right: 1px solid #E5E7EB; }
+            #content { background: #F5F7FA; }
+            #sec { background: #FFFFFF; border: 1px solid #E6EAF0; border-radius: 12px; }
+            #footer { background: #FFFFFF; border-top: 1px solid #E5E7EB; }
+            #brand { font-size: 15px; font-weight: 700; color: #111827; }
+            #brand_sub { font-size: 11px; color: #6B7280; }
+            #page_title { font-size: 16px; font-weight: 700; color: #111827; }
+            #sec_title { font-size: 12px; font-weight: 600; color: #6B7280; }
+            #hint { font-size: 12px; color: #6B7280; }
+            #nav {
+                text-align: left; border: none; border-radius: 8px;
+                padding: 0 12px; font-size: 13px; color: #4B5563;
+                background: transparent;
+            }
+            #nav:hover { background: #F3F4F6; color: #111827; }
+            #nav:checked { background: #EFF6FF; color: #2563EB; font-weight: 600; }
+            QLabel { color: #374151; font-size: 13px; background: transparent; }
+            QCheckBox { color: #374151; font-size: 13px; spacing: 8px; }
+            QLineEdit {
+                border: 1px solid #D1D5DB; border-radius: 6px;
+                padding: 0 10px; background: #FFFFFF; color: #111827; font-size: 13px;
+            }
             QLineEdit:focus { border-color: #2563EB; }
-            QPlainTextEdit { border: 1px solid #D1D5DB; border-radius: 8px;
-                             padding: 6px 8px; background: #FFFFFF; font-size: 13px; }
-            QLabel { color: #374151; font-size: 13px; }
-            QCheckBox { color: #374151; font-size: 13px; }
+            QPlainTextEdit {
+                border: 1px solid #D1D5DB; border-radius: 8px;
+                padding: 8px 10px; background: #FFFFFF; color: #111827; font-size: 13px;
+            }
+            QPlainTextEdit:focus { border-color: #2563EB; }
+            #btn_ghost {
+                background: #FFFFFF; color: #374151; border: 1px solid #D1D5DB;
+                border-radius: 8px; padding: 0 12px; font-size: 13px;
+            }
+            #btn_ghost:hover { background: #F9FAFB; border-color: #9CA3AF; }
+            #btn_primary {
+                background: #2563EB; color: #FFFFFF; border: none;
+                border-radius: 8px; padding: 0 16px; font-size: 13px; font-weight: 600;
+            }
+            #btn_primary:hover { background: #1D4ED8; }
+            #btn_danger {
+                background: #FFFFFF; color: #DC2626; border: 1px solid #FECACA;
+                border-radius: 8px; padding: 0 12px; font-size: 13px;
+            }
+            #btn_danger:hover { background: #FEF2F2; }
         """
-        self.setStyleSheet(self._light_qss)
+        self._dark_qss = """
+            QDialog { background: #14171D; }
+            #sidebar { background: #1B1F27; border-right: 1px solid #2A303C; }
+            #content { background: #14171D; }
+            #sec { background: #1C2029; border: 1px solid #2A303C; border-radius: 12px; }
+            #footer { background: #1B1F27; border-top: 1px solid #2A303C; }
+            #brand { font-size: 15px; font-weight: 700; color: #F8FAFC; }
+            #brand_sub { font-size: 11px; color: #94A3B8; }
+            #page_title { font-size: 16px; font-weight: 700; color: #F8FAFC; }
+            #sec_title { font-size: 12px; font-weight: 600; color: #94A3B8; }
+            #hint { font-size: 12px; color: #94A3B8; }
+            #nav {
+                text-align: left; border: none; border-radius: 8px;
+                padding: 0 12px; font-size: 13px; color: #94A3B8;
+                background: transparent;
+            }
+            #nav:hover { background: #232834; color: #F1F5F9; }
+            #nav:checked { background: #253047; color: #60A5FA; font-weight: 600; }
+            QLabel { color: #CBD5E1; font-size: 13px; background: transparent; }
+            QCheckBox { color: #CBD5E1; font-size: 13px; spacing: 8px; }
+            QComboBox {
+                background: #232834; color: #F1F5F9; border: 1px solid #333B4A;
+                border-radius: 6px; padding: 0 10px; font-size: 13px;
+            }
+            QComboBox QAbstractItemView {
+                background: #232834; color: #F1F5F9;
+                selection-background-color: #2F3B52; border: 1px solid #333B4A;
+            }
+            QLineEdit {
+                border: 1px solid #333B4A; border-radius: 6px;
+                padding: 0 10px; background: #232834; color: #F1F5F9; font-size: 13px;
+            }
+            QLineEdit:focus { border-color: #3B82F6; }
+            QPlainTextEdit {
+                border: 1px solid #333B4A; border-radius: 8px;
+                padding: 8px 10px; background: #232834; color: #F1F5F9; font-size: 13px;
+            }
+            QPlainTextEdit:focus { border-color: #3B82F6; }
+            #btn_ghost {
+                background: #232834; color: #E2E8F0; border: 1px solid #333B4A;
+                border-radius: 8px; padding: 0 12px; font-size: 13px;
+            }
+            #btn_ghost:hover { background: #2B3140; }
+            #btn_primary {
+                background: #2563EB; color: #FFFFFF; border: none;
+                border-radius: 8px; padding: 0 16px; font-size: 13px; font-weight: 600;
+            }
+            #btn_primary:hover { background: #1D4ED8; }
+            #btn_danger {
+                background: #232834; color: #F87171; border: 1px solid #5B2B30;
+                border-radius: 8px; padding: 0 12px; font-size: 13px;
+            }
+            #btn_danger:hover { background: #332026; }
+        """
         self.setWindowTitle("课堂同传 · 设置")
-        self.setWindowFlag(Qt.Tool, True)
-        self.setMinimumSize(460, 320)
-        self.setSizeGripEnabled(True)
-        self.resize(580, 450)
+        self.setMinimumSize(620, 440)
+        self.resize(680, 490)
         self._cfg = dict(cfg)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 12)
-        lay.setSpacing(10)
+        root = QHBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        tabs = QTabWidget()
+        # ---------- 左侧导航栏 ----------
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(156)
+        sbl = QVBoxLayout(sidebar)
+        sbl.setContentsMargins(12, 18, 12, 14)
+        sbl.setSpacing(4)
 
-        # ---------- 一、识别与翻译 ----------
-        p1 = QWidget()
-        f1 = QFormLayout(p1)
-        f1.setContentsMargins(16, 16, 16, 12)
-        f1.setSpacing(12)
-        f1.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        brand = QLabel("CaptiNote")
+        brand.setObjectName("brand")
+        brand_sub = QLabel("设置")
+        brand_sub.setObjectName("brand_sub")
+        sbl.addWidget(brand)
+        sbl.addWidget(brand_sub)
+        sbl.addSpacing(12)
+
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        for idx_nav, text_nav in enumerate(["识别与翻译", "字幕外观", "课程术语表"]):
+            nb = QPushButton(text_nav)
+            nb.setObjectName("nav")
+            nb.setCheckable(True)
+            nb.setFixedHeight(36)
+            nb.setCursor(Qt.PointingHandCursor)
+            self.nav_group.addButton(nb, idx_nav)
+            sbl.addWidget(nb)
+            if idx_nav == 0:
+                nb.setChecked(True)
+
+        sbl.addStretch(1)
+        sb_foot = QLabel("本地优先 · 隐私安全")
+        sb_foot.setObjectName("brand_sub")
+        sbl.addWidget(sb_foot)
+        root.addWidget(sidebar)
+
+        # ---------- 右侧内容 + 底栏 ----------
+        right = QWidget()
+        right.setObjectName("content")
+        rlay = QVBoxLayout(right)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        rlay.setSpacing(0)
+
+        self.stack = QStackedWidget()
+        self.nav_group.idClicked.connect(self.stack.setCurrentIndex)
+
+        def _make_card(title_txt: str):
+            card = QFrame()
+            card.setObjectName("sec")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(16, 12, 16, 14)
+            cl.setSpacing(10)
+            st = QLabel(title_txt)
+            st.setObjectName("sec_title")
+            cl.addWidget(st)
+            return card, cl
+
+        # ---------- Page 0: 识别与翻译 ----------
+        p0 = QWidget()
+        v0 = QVBoxLayout(p0)
+        v0.setContentsMargins(20, 18, 20, 14)
+        v0.setSpacing(12)
+        t0 = QLabel("识别与翻译")
+        t0.setObjectName("page_title")
+        v0.addWidget(t0)
+
+        c_tr, c_tr_l = _make_card("翻译服务")
+        f_tr = QFormLayout()
+        f_tr.setContentsMargins(0, 0, 0, 0)
+        f_tr.setSpacing(10)
+        f_tr.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         self.cb_tr = QComboBox()
+        self.cb_tr.setFixedHeight(32)
         self.cb_tr.addItems(self.TR_LABELS)
         cur = self._cfg.get("translator", "local")
         if cur in self.TR_VALUES:
             self.cb_tr.setCurrentIndex(self.TR_VALUES.index(cur))
-        f1.addRow("翻译方式", self.cb_tr)
+        f_tr.addRow("翻译方式", self.cb_tr)
 
         self.ed_key = QLineEdit(self._cfg.get("api_key", ""))
+        self.ed_key.setFixedHeight(32)
         self.ed_key.setEchoMode(QLineEdit.Password)
         self.ed_key.setPlaceholderText("sk-...（只有 DeepSeek 才用到，只存在本机 config.json）")
         self.btn_eye = QPushButton("显示")
-        self.btn_eye.setFixedWidth(52)
+        self.btn_eye.setObjectName("btn_ghost")
+        self.btn_eye.setFixedHeight(32)
+        self.btn_eye.setMinimumWidth(58)
+        self.btn_eye.setCursor(Qt.PointingHandCursor)
 
         def _toggle_eye():
             show = self.ed_key.echoMode() == QLineEdit.Password
@@ -2072,28 +2221,34 @@ class SettingsDialog(QDialog):
         key_row.setSpacing(6)
         key_row.addWidget(self.ed_key, 1)
         key_row.addWidget(self.btn_eye)
-        f1.addRow("API Key", key_row)
+        f_tr.addRow("API Key", key_row)
 
         def _key_changed(text: str):
             if text.strip() and self.TR_VALUES[self.cb_tr.currentIndex()] in ("mymemory", "local"):
                 self.cb_tr.setCurrentIndex(self.TR_VALUES.index("deepseek"))
 
         self.ed_key.textChanged.connect(_key_changed)
+        c_tr_l.addLayout(f_tr)
+        v0.addWidget(c_tr)
 
-        self.cb_model = QComboBox()
-        for _label, _val in [
-            ("轻量 small · 约 460 MB · 快，准确率一般", "small"),
-            ("标准 large-v3-turbo · 约 780 MB · 推荐", "large-v3-turbo"),
-            ("多语言 large-v3 · 约 3 GB · 支持日韩等", "large-v3"),
-        ]:
-            self.cb_model.addItem(_label, _val)
-        _cur = self._cfg.get("model", "large-v3-turbo")
-        for _i in range(self.cb_model.count()):
-            if self.cb_model.itemData(_i) == _cur:
-                self.cb_model.setCurrentIndex(_i)
-        f1.addRow("识别模型", self.cb_model)
+        c_asr, c_asr_l = _make_card("语音识别与音频")
+        f_asr = QFormLayout()
+        f_asr.setContentsMargins(0, 0, 0, 0)
+        f_asr.setSpacing(10)
+        f_asr.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        self.cb_engine = QComboBox()
+        self.cb_engine.setFixedHeight(32)
+        self.cb_engine.addItem("Parakeet（英语推荐，快 13 倍、自带标点）", "parakeet")
+        self.cb_engine.addItem("Whisper（支持多语言，延迟较高）", "whisper")
+        _eng = self._cfg.get("asr_engine", "parakeet")
+        for _i in range(self.cb_engine.count()):
+            if self.cb_engine.itemData(_i) == _eng:
+                self.cb_engine.setCurrentIndex(_i)
+        f_asr.addRow("识别引擎", self.cb_engine)
 
         self.cb_lang = QComboBox()
+        self.cb_lang.setFixedHeight(32)
         for _label, _val in [
             ("英语（推荐，最快最准）", "en"),
             ("自动检测", None),
@@ -2108,18 +2263,34 @@ class SettingsDialog(QDialog):
         for _i in range(self.cb_lang.count()):
             if self.cb_lang.itemData(_i) == _cl:
                 self.cb_lang.setCurrentIndex(_i)
-        f1.addRow("识别语言", self.cb_lang)
+        f_asr.addRow("识别语言", self.cb_lang)
 
-        self.cb_engine = QComboBox()
-        self.cb_engine.addItem("Parakeet（英语推荐，快 13 倍、自带标点）", "parakeet")
-        self.cb_engine.addItem("Whisper（支持多语言，延迟较高）", "whisper")
-        _eng = self._cfg.get("asr_engine", "parakeet")
-        for _i in range(self.cb_engine.count()):
-            if self.cb_engine.itemData(_i) == _eng:
-                self.cb_engine.setCurrentIndex(_i)
-        f1.addRow("识别引擎", self.cb_engine)
+        self.cb_model = QComboBox()
+        self.cb_model.setFixedHeight(32)
+        for _label, _val in [
+            ("轻量 small · 约 460 MB · 快，准确率一般", "small"),
+            ("标准 large-v3-turbo · 约 780 MB · 推荐", "large-v3-turbo"),
+            ("多语言 large-v3 · 约 3 GB · 支持日韩等", "large-v3"),
+        ]:
+            self.cb_model.addItem(_label, _val)
+        _cur = self._cfg.get("model", "large-v3-turbo")
+        for _i in range(self.cb_model.count()):
+            if self.cb_model.itemData(_i) == _cur:
+                self.cb_model.setCurrentIndex(_i)
+        f_asr.addRow("Whisper 模型", self.cb_model)
+
+        self.cb_src = QComboBox()
+        self.cb_src.setFixedHeight(32)
+        self.cb_src.addItem("麦克风（上课）", "mic")
+        self.cb_src.addItem("系统声音（网课/视频）", "system")
+        _as = self._cfg.get("audio_source", "mic")
+        for _i in range(self.cb_src.count()):
+            if self.cb_src.itemData(_i) == _as:
+                self.cb_src.setCurrentIndex(_i)
+        f_asr.addRow("音频来源", self.cb_src)
 
         self.cb_mic = QComboBox()
+        self.cb_mic.setFixedHeight(32)
         for idx, name in _input_devices():
             self.cb_mic.addItem(str(name), idx)
         dev = self._cfg.get("device")
@@ -2127,24 +2298,20 @@ class SettingsDialog(QDialog):
             if self.cb_mic.itemData(i) == dev:
                 self.cb_mic.setCurrentIndex(i)
                 break
-        f1.addRow("麦克风", self.cb_mic)
+        f_asr.addRow("麦克风", self.cb_mic)
+        c_asr_l.addLayout(f_asr)
+        v0.addWidget(c_asr)
 
-        self.cb_src = QComboBox()
-        self.cb_src.addItem("麦克风（上课）", "mic")
-        self.cb_src.addItem("系统声音（网课/视频）", "system")
-        _as = self._cfg.get("audio_source", "mic")
-        for _i in range(self.cb_src.count()):
-            if self.cb_src.itemData(_i) == _as:
-                self.cb_src.setCurrentIndex(_i)
-        f1.addRow("音频来源", self.cb_src)
-
-        tip1 = QLabel("换引擎、模型、语言或麦克风后要重启程序才生效；翻译方式和 key 保存即生效。")
+        tip1 = QLabel("换引擎、模型、语言或麦克风后需重启生效；翻译方式与 Key 保存即生效。")
+        tip1.setObjectName("hint")
         tip1.setWordWrap(True)
-        tip1.setStyleSheet("color:#7b8798; font-size:12px;")
-        f1.addRow("", tip1)
+        v0.addWidget(tip1)
+        v0.addStretch(1)
 
         def _sync_enabled():
             self.cb_mic.setEnabled(self.cb_src.currentData() != "system")
+            use_para = self.cb_engine.currentData() == "parakeet" and self.cb_lang.currentData() in ("en", None)
+            self.cb_model.setEnabled(not use_para)
             is_ds = self.TR_VALUES[self.cb_tr.currentIndex()] == "deepseek"
             self.ed_key.setPlaceholderText(
                 "sk-...（只存在本机 config.json）"
@@ -2153,61 +2320,85 @@ class SettingsDialog(QDialog):
 
         self.cb_tr.currentIndexChanged.connect(lambda _i: _sync_enabled())
         self.cb_src.currentIndexChanged.connect(lambda _i: _sync_enabled())
+        self.cb_engine.currentIndexChanged.connect(lambda _i: _sync_enabled())
+        self.cb_lang.currentIndexChanged.connect(lambda _i: _sync_enabled())
         _sync_enabled()
-        tabs.addTab(p1, "识别与翻译")
+        self.stack.addWidget(p0)
 
-        # ---------- 二、字幕外观 ----------
-        p2 = QWidget()
-        f2 = QFormLayout(p2)
-        f2.setContentsMargins(16, 16, 16, 12)
-        f2.setSpacing(12)
+        # ---------- Page 1: 字幕外观 ----------
+        p1 = QWidget()
+        v1 = QVBoxLayout(p1)
+        v1.setContentsMargins(20, 18, 20, 14)
+        v1.setSpacing(12)
+        t1 = QLabel("字幕外观")
+        t1.setObjectName("page_title")
+        v1.addWidget(t1)
+
+        c_app, c_app_l = _make_card("主题与排版")
+        f2 = QFormLayout()
+        f2.setContentsMargins(0, 0, 0, 0)
+        f2.setSpacing(10)
         f2.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         self.cb_theme = QComboBox()
+        self.cb_theme.setFixedHeight(32)
         self.cb_theme.addItems(["深色", "浅色"])
         if self._cfg.get("theme") == "light":
             self.cb_theme.setCurrentIndex(1)
         f2.addRow("界面主题", self.cb_theme)
 
         self.cb_font = QComboBox()
+        self.cb_font.setFixedHeight(32)
         self.cb_font.addItems(["小", "标准", "大", "特大"])
         _fs = float(self._cfg.get("font_scale", 1.0))
         self.cb_font.setCurrentIndex(min(3, max(0, round((_fs - 0.85) / 0.15))))
         f2.addRow("字幕字号", self.cb_font)
 
         self.cb_lines = QComboBox()
+        self.cb_lines.setFixedHeight(32)
         self.cb_lines.addItems(["1 行", "2 行", "3 行", "4 行", "5 行"])
         self.cb_lines.setCurrentIndex(min(4, max(0, int(self._cfg.get("max_lines", 3)) - 1)))
         f2.addRow("显示行数", self.cb_lines)
 
         self.cb_opacity = QComboBox()
+        self.cb_opacity.setFixedHeight(32)
         self.cb_opacity.addItems(["70%", "80%", "90%", "100%"])
         self.cb_opacity.setCurrentIndex(
             min(3, max(0, {70: 0, 80: 1, 90: 2, 100: 3}.get(
                 int(self._cfg.get("opacity", 100)), 3)))
         )
         f2.addRow("背景不透明度", self.cb_opacity)
+        c_app_l.addLayout(f2)
+        v1.addWidget(c_app)
 
-        self.cb_lock = QCheckBox("锁定窗口大小（拖不动）")
+        c_win, c_win_l = _make_card("窗口行为")
+        w_row = QHBoxLayout()
+        w_row.setContentsMargins(0, 0, 0, 0)
+        w_row.setSpacing(12)
+        self.cb_lock = QCheckBox("锁定窗口大小（防止误拖边缘）")
         self.cb_lock.setChecked(bool(self._cfg.get("lock_size")))
-        f2.addRow("窗口", self.cb_lock)
-
         btn_remember = QPushButton("把当前大小设为默认")
+        btn_remember.setObjectName("btn_ghost")
+        btn_remember.setFixedHeight(32)
+        btn_remember.setCursor(Qt.PointingHandCursor)
         btn_remember.clicked.connect(self._remember_size)
-        f2.addRow("", btn_remember)
-        tabs.addTab(p2, "字幕外观")
+        w_row.addWidget(self.cb_lock, 1)
+        w_row.addWidget(btn_remember)
+        c_win_l.addLayout(w_row)
+        v1.addWidget(c_win)
+        v1.addStretch(1)
+        self.stack.addWidget(p1)
 
-        # ---------- 三、术语表 ----------
-        p3 = QWidget()
-        v3 = QVBoxLayout(p3)
-        v3.setContentsMargins(16, 14, 16, 12)
-        v3.setSpacing(8)
+        # ---------- Page 2: 课程术语表 ----------
+        p2 = QWidget()
+        v2 = QVBoxLayout(p2)
+        v2.setContentsMargins(20, 18, 20, 14)
+        v2.setSpacing(12)
+        t2 = QLabel("课程术语表")
+        t2.setObjectName("page_title")
+        v2.addWidget(t2)
 
-        tip3 = QLabel("一行一条。左边是容易听错的，右边是想要的写法。")
-        tip3.setWordWrap(True)
-        tip3.setStyleSheet("color:#7b8798; font-size:12px;")
-        v3.addWidget(tip3)
-
+        c_gl, c_gl_l = _make_card("按课程管理词表")
         self._courses = [dict(c) for c in (self._cfg.get("courses") or [])]
         if not self._courses:
             self._courses = [{"name": "默认课程",
@@ -2215,8 +2406,10 @@ class SettingsDialog(QDialog):
         _act = self._cfg.get("active_course") or self._courses[0]["name"]
 
         crow = QHBoxLayout()
+        crow.setSpacing(6)
         crow.addWidget(QLabel("课程"))
         self.cb_course = QComboBox()
+        self.cb_course.setFixedHeight(32)
         for c in self._courses:
             self.cb_course.addItem(c["name"])
         idx = [c["name"] for c in self._courses].index(_act) if _act in [
@@ -2224,12 +2417,18 @@ class SettingsDialog(QDialog):
         self.cb_course.setCurrentIndex(idx)
         crow.addWidget(self.cb_course, 1)
         b_new = QPushButton("新建")
-        b_new.setFixedWidth(58)
+        b_new.setObjectName("btn_ghost")
+        b_new.setFixedHeight(32)
+        b_new.setMinimumWidth(58)
+        b_new.setCursor(Qt.PointingHandCursor)
         b_del = QPushButton("删除")
-        b_del.setFixedWidth(58)
+        b_del.setObjectName("btn_danger")
+        b_del.setFixedHeight(32)
+        b_del.setMinimumWidth(58)
+        b_del.setCursor(Qt.PointingHandCursor)
         crow.addWidget(b_new)
         crow.addWidget(b_del)
-        v3.addLayout(crow)
+        c_gl_l.addLayout(crow)
 
         self.ed_gloss = QPlainTextEdit(self._courses[idx]["glossary"])
         self.ed_gloss.setPlaceholderText(
@@ -2238,34 +2437,52 @@ class SettingsDialog(QDialog):
             "lab two / 实验二\n"
             "turbine 风机  blade 叶片  nacelle 机舱"
         )
-        v3.addWidget(self.ed_gloss, 1)
-        tabs.addTab(p3, "术语表")
+        c_gl_l.addWidget(self.ed_gloss, 1)
+        v2.addWidget(c_gl, 1)
+
+        tip3 = QLabel("一行一条。左边写容易听错的词，右边写希望纠正或翻译的写法。")
+        tip3.setObjectName("hint")
+        tip3.setWordWrap(True)
+        v2.addWidget(tip3)
 
         self.cb_course.currentIndexChanged.connect(self._switch_course)
         b_new.clicked.connect(self._new_course)
         b_del.clicked.connect(self._del_course)
+        self.stack.addWidget(p2)
 
-        lay.addWidget(tabs, 1)
+        rlay.addWidget(self.stack, 1)
 
-        bb = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        b_save = bb.button(QDialogButtonBox.Save)
-        b_save.setText("保存")
-        b_save.setStyleSheet(
-            "QPushButton { background:#2563EB; color:#FFFFFF; border:none; "
-            "border-radius:8px; padding:6px 20px; font-weight:600; }"
-            "QPushButton:hover { background:#1D4ED8; }"
-        )
-        bb.button(QDialogButtonBox.Cancel).setText("取消")
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
+        # ---------- 底部操作栏 ----------
+        footer = QFrame()
+        footer.setObjectName("footer")
+        fl = QHBoxLayout(footer)
+        fl.setContentsMargins(20, 12, 20, 12)
+        fl.setSpacing(8)
+        fl.addStretch(1)
+        b_cancel = QPushButton("取消")
+        b_cancel.setObjectName("btn_ghost")
+        b_cancel.setFixedHeight(32)
+        b_cancel.setMinimumWidth(72)
+        b_cancel.setCursor(Qt.PointingHandCursor)
+        b_save = QPushButton("保存设置")
+        b_save.setObjectName("btn_primary")
+        b_save.setFixedHeight(32)
+        b_save.setMinimumWidth(92)
+        b_save.setCursor(Qt.PointingHandCursor)
+        b_cancel.clicked.connect(self.reject)
+        b_save.clicked.connect(self.accept)
+        fl.addWidget(b_cancel)
+        fl.addWidget(b_save)
+        rlay.addWidget(footer)
+
+        root.addWidget(right, 1)
 
         self.setWindowIcon(QIcon(os.path.join(ROOT, "app.png")))
         self.cb_theme.currentIndexChanged.connect(self._apply_theme)
         self._apply_theme()
 
     def _apply_theme(self):
-        self.setStyleSheet(self._light_qss if self.cb_theme.currentIndex() == 1 else DARK_QSS)
+        self.setStyleSheet(self._light_qss if self.cb_theme.currentIndex() == 1 else self._dark_qss)
 
     def values(self) -> dict:
         cfg = dict(self._cfg)
