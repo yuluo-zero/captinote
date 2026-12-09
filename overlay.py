@@ -1260,7 +1260,7 @@ class Overlay(QWidget):
 
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(16, 10, 14, 12)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         bar = QHBoxLayout()
         bar.setSpacing(2)
@@ -1331,7 +1331,7 @@ class Overlay(QWidget):
         self.holder = QWidget()
         self.holder.setStyleSheet("background:transparent;")
         self.vbox = QVBoxLayout(self.holder)
-        self.vbox.setContentsMargins(0, 4, 0, 4)
+        self.vbox.setContentsMargins(0, 2, 0, 2)
         self.vbox.setSpacing(12)
         self.vbox.addStretch(1)
         self.scroll.setWidget(self.holder)
@@ -1348,6 +1348,13 @@ class Overlay(QWidget):
         sb.rangeChanged.connect(self._on_scroll_range)
         sb.sliderMoved.connect(self._on_user_scroll)
         sb.sliderReleased.connect(self._on_user_scroll_end)
+        sb.valueChanged.connect(self._on_scroll_value)
+
+        self.btn_bottom = QPushButton("↓ 最新", self.scroll.viewport())
+        self.btn_bottom.setObjectName("jump")
+        self.btn_bottom.setCursor(Qt.PointingHandCursor)
+        self.btn_bottom.setVisible(False)
+        self.btn_bottom.clicked.connect(self._jump_bottom)
 
         self.fade = FadeOut(QColor(22, 24, 30), self.scroll.viewport())
 
@@ -1369,6 +1376,10 @@ class Overlay(QWidget):
         et = ev.type()
         if et == QEvent.Resize and obj is self.scroll.viewport():
             self._place_fade()
+            self._place_jump()
+            if getattr(self, "_follow_bottom", True):
+                self._scroll_bottom()
+                QTimer.singleShot(0, self._scroll_bottom)
             return False
 
         if et == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
@@ -1504,12 +1515,21 @@ class Overlay(QWidget):
             #sep    {{ background-color: {c['sep']}; }}
             #draft  {{
                 color: {c['draft']};
-                font-size: {15*s:.0f}px;
+                font-size: {14*s:.0f}px;
                 background: {draft_bg};
                 border: 1px solid {draft_bd};
-                border-radius: 10px;
-                padding: 6px 10px;
+                border-radius: 8px;
+                padding: 4px 9px;
             }}
+            #jump   {{
+                background: #2563EB;
+                color: #FFFFFF;
+                border: none;
+                border-radius: 10px;
+                font-size: 11px;
+                padding: 2px 8px;
+            }}
+            #jump:hover {{ background: #1D4ED8; }}
             #tool   {{
                 color: {c['tool']};
                 background: transparent;
@@ -1811,8 +1831,8 @@ class Overlay(QWidget):
 
     def set_draft(self, en: str = "", zh: str = ""):
         """正在说的那一句：动态按窗宽折行测高并保护正文区，说完升格成定稿。"""
-        en = (en or "").strip()
-        zh = _clean_draft_zh(zh) if getattr(self, "draft_zh", False) else ""
+        en = (en or "").strip().lstrip("…·⋯. ")
+        zh = (_clean_draft_zh(zh) if getattr(self, "draft_zh", False) else "").lstrip("…·⋯. ")
         self._last_draft = (en, zh)
         if not en and not zh:
             self.draft.setText("")
@@ -1821,18 +1841,21 @@ class Overlay(QWidget):
             if getattr(self, "_follow_bottom", True):
                 QTimer.singleShot(0, self._scroll_bottom)
             return
+        from PySide6.QtGui import QTextDocument
+
         s = self.scale * self.font_scale
         c = self._palette()
-        en_px = max(10, round(11.5 * s))
-        zh_px = max(12, round(14.0 * s))
-        avail_w = max(150, self.card.width() - 56)
-        en_per_line = max(16, int(avail_w / max(6.0, en_px * 0.56)))
-        lim_en = max(24, en_per_line * (1 if zh else 2) - 2)
+        en_px = max(10, round(11.0 * s))
+        zh_px = max(12, round(13.5 * s))
+        box_w = self.draft.width() if self.draft.width() > 80 else max(180, self.card.width() - 32)
+        text_w = max(140, box_w - 22)
+        en_per_line = max(16, int(text_w / max(6.0, en_px * 0.56)))
+        lim_en = max(22, en_per_line * (1 if zh else 2) - 2)
         if len(en) > lim_en:
             en = "…" + en[-lim_en:].lstrip()
         else:
             en = ("· " + en) if en else ""
-        zh_per_line = max(10, int(avail_w / max(10.0, zh_px * 1.05)))
+        zh_per_line = max(10, int(text_w / max(10.0, zh_px * 1.05)))
         lim_zh = max(14, zh_per_line * 2 - 2)
         if len(zh) > lim_zh:
             zh = "…" + zh[-lim_zh:].lstrip()
@@ -1843,16 +1866,25 @@ class Overlay(QWidget):
             parts.append(f'<span style="font-size:{en_px}px;color:{c["draft"]}">{html.escape(en)}</span>')
         if zh:
             parts.append(f'<span style="font-size:{zh_px}px;color:{c["en"]}">{html.escape(zh)}</span>')
-        self.draft.setText("<br>".join(parts))
+        body_html = (
+            '<div style="font-family:\'Microsoft YaHei UI\',\'Segoe UI\',sans-serif;line-height:135%;">'
+            + "<br>".join(parts)
+            + "</div>"
+        )
+        self.draft.setText(body_html)
         self.draft.setTextFormat(Qt.RichText)
-        h = self.draft.heightForWidth(avail_w)
-        if h <= 0:
-            h = self.draft.sizeHint().height()
-        max_h = min(90, max(38, int(self.height() * 0.28)))
-        self.draft.setFixedHeight(min(max_h, max(32, h + 16)))
+        doc = QTextDocument()
+        doc.setDocumentMargin(0)
+        doc.setDefaultFont(self.draft.font())
+        doc.setHtml(body_html)
+        doc.setTextWidth(text_w)
+        text_h = int(doc.size().height() + 0.999)
+        max_h = min(84, max(36, int(self.height() * 0.30)))
+        self.draft.setFixedHeight(min(max_h, max(28, text_h + 12)))
         self.draft.setVisible(True)
         if getattr(self, "_follow_bottom", True):
             QTimer.singleShot(0, self._scroll_bottom)
+            QTimer.singleShot(40, self._scroll_bottom)
 
     def show_text(self, orig: str, trans: str):
         self.set_draft()
@@ -1882,17 +1914,46 @@ class Overlay(QWidget):
         else:
             QTimer.singleShot(90, self._place_fade)
 
+    def _place_jump(self):
+        if getattr(self, "btn_bottom", None) is None or getattr(self, "scroll", None) is None:
+            return
+        sb = self.scroll.verticalScrollBar()
+        show = (not getattr(self, "_follow_bottom", True)) and (sb.maximum() - sb.value() > 48)
+        self.btn_bottom.setVisible(show)
+        if show:
+            vp = self.scroll.viewport()
+            self.btn_bottom.adjustSize()
+            self.btn_bottom.move(
+                max(4, vp.width() - self.btn_bottom.width() - 8),
+                max(4, vp.height() - self.btn_bottom.height() - 6),
+            )
+            self.btn_bottom.raise_()
+
+    def _jump_bottom(self):
+        self._follow_bottom = True
+        self._scroll_bottom()
+
+    def _on_scroll_value(self, val: int):
+        if getattr(self, "_prog_scroll", False):
+            return
+        sb = self.scroll.verticalScrollBar()
+        if (sb.maximum() - val) <= 48:
+            self._follow_bottom = True
+        self._place_jump()
+
     def _on_user_scroll(self, val: int):
         if getattr(self, "_prog_scroll", False):
             return
         sb = self.scroll.verticalScrollBar()
-        self._follow_bottom = (sb.maximum() - val) <= 36
+        self._follow_bottom = (sb.maximum() - val) <= 48
+        self._place_jump()
 
     def _on_user_scroll_end(self):
         if getattr(self, "_prog_scroll", False):
             return
         sb = self.scroll.verticalScrollBar()
-        self._follow_bottom = (sb.maximum() - sb.value()) <= 36
+        self._follow_bottom = (sb.maximum() - sb.value()) <= 48
+        self._place_jump()
 
     def _on_scroll_range(self, _mn: int, _mx: int):
         if getattr(self, "_follow_bottom", True):
@@ -1906,6 +1967,7 @@ class Overlay(QWidget):
         finally:
             self._prog_scroll = False
         self._place_fade()
+        self._place_jump()
 
 
 # --------------------------------------------------------------------------- #
