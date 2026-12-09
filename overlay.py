@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -63,6 +64,8 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QSystemTrayIcon,
     QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -1183,6 +1186,45 @@ QDialog QLineEdit:focus { border-color: #2563EB; }
 """
 
 
+MENU_QSS = """
+QMenu {
+    background: #FFFFFF;
+    border: 1px solid #E5E7EB;
+    border-radius: 10px;
+    padding: 6px;
+    font-family: "Microsoft YaHei UI", "Segoe UI", "PingFang SC", sans-serif;
+    font-size: 13px;
+    color: #1F2937;
+}
+QMenu::item {
+    padding: 7px 14px 7px 12px;
+    border-radius: 6px;
+    margin: 1px 0;
+}
+QMenu::item:selected {
+    background: #EFF6FF;
+    color: #2563EB;
+}
+QMenu::separator {
+    height: 1px;
+    background: #F1F5F9;
+    margin: 5px 8px;
+}
+QMenu::indicator {
+    width: 14px;
+    height: 14px;
+    margin-left: 4px;
+}
+"""
+
+
+def _style_menu(m: QMenu) -> QMenu:
+    m.setWindowFlags(m.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
+    m.setAttribute(Qt.WA_TranslucentBackground, True)
+    m.setStyleSheet(MENU_QSS)
+    return m
+
+
 
 def _fmt_time(sec) -> str:
     sec = max(0, int(sec))
@@ -2057,6 +2099,38 @@ class SettingsDialog(QDialog):
                 border-radius: 8px; padding: 0 12px; font-size: 13px;
             }
             #btn_danger:hover { background: #FEF2F2; }
+            #count_badge {
+                background: #F3F4F6; color: #4B5563; border-radius: 10px;
+                padding: 2px 8px; font-size: 11px; font-weight: 600;
+            }
+            #pill_seg {
+                background: #F3F4F6; color: #6B7280; border: 1px solid #E5E7EB;
+                border-radius: 6px; padding: 0 10px; font-size: 12px;
+            }
+            #pill_seg:hover { color: #111827; }
+            #pill_seg:checked {
+                background: #FFFFFF; color: #2563EB; border-color: #CBD5E1; font-weight: 600;
+            }
+            #gloss_tbl {
+                border: 1px solid #E5E7EB; border-radius: 8px; background: #FFFFFF;
+                alternate-background-color: #F9FAFB; color: #111827; font-size: 12px;
+                selection-background-color: #EFF6FF; selection-color: #111827;
+            }
+            #gloss_tbl::item { padding: 4px 8px; border-bottom: 1px solid #F3F4F6; }
+            QHeaderView::section {
+                background: #F8FAFC; color: #6B7280; border: none;
+                border-bottom: 1px solid #E5E7EB; padding: 6px 8px;
+                font-size: 11px; font-weight: 600;
+            }
+            #row_del {
+                background: transparent; border: none; color: #9CA3AF;
+                font-size: 14px; border-radius: 4px;
+            }
+            #row_del:hover { background: #FEE2E2; color: #DC2626; }
+            QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; }
+            QScrollBar::handle:vertical { background: #D1D5DB; border-radius: 3px; min-height: 24px; }
+            QScrollBar::handle:vertical:hover { background: #9CA3AF; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         """
         self._dark_qss = """
             QDialog { background: #14171D; }
@@ -2111,6 +2185,38 @@ class SettingsDialog(QDialog):
                 border-radius: 8px; padding: 0 12px; font-size: 13px;
             }
             #btn_danger:hover { background: #332026; }
+            #count_badge {
+                background: #232834; color: #94A3B8; border-radius: 10px;
+                padding: 2px 8px; font-size: 11px; font-weight: 600;
+            }
+            #pill_seg {
+                background: #232834; color: #94A3B8; border: 1px solid #333B4A;
+                border-radius: 6px; padding: 0 10px; font-size: 12px;
+            }
+            #pill_seg:hover { color: #F1F5F9; }
+            #pill_seg:checked {
+                background: #253047; color: #60A5FA; border-color: #3B82F6; font-weight: 600;
+            }
+            #gloss_tbl {
+                border: 1px solid #333B4A; border-radius: 8px; background: #1C2029;
+                alternate-background-color: #212631; color: #F1F5F9; font-size: 12px;
+                selection-background-color: #253047; selection-color: #F8FAFC;
+            }
+            #gloss_tbl::item { padding: 4px 8px; border-bottom: 1px solid #2A303C; }
+            QHeaderView::section {
+                background: #232834; color: #94A3B8; border: none;
+                border-bottom: 1px solid #333B4A; padding: 6px 8px;
+                font-size: 11px; font-weight: 600;
+            }
+            #row_del {
+                background: transparent; border: none; color: #64748B;
+                font-size: 14px; border-radius: 4px;
+            }
+            #row_del:hover { background: #451B22; color: #F87171; }
+            QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; }
+            QScrollBar::handle:vertical { background: #3B4252; border-radius: 3px; min-height: 24px; }
+            QScrollBar::handle:vertical:hover { background: #4C566A; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         """
         self.setWindowTitle("课堂同传 · 设置")
         self.setMinimumSize(620, 440)
@@ -2428,7 +2534,63 @@ class SettingsDialog(QDialog):
         b_del.setCursor(Qt.PointingHandCursor)
         crow.addWidget(b_new)
         crow.addWidget(b_del)
+        crow.addSpacing(6)
+
+        self.lab_gloss_cnt = QLabel("0 条")
+        self.lab_gloss_cnt.setObjectName("count_badge")
+        crow.addWidget(self.lab_gloss_cnt)
+
+        self.gloss_mode_group = QButtonGroup(self)
+        self.gloss_mode_group.setExclusive(True)
+        self.btn_mode_list = QPushButton("列表")
+        self.btn_mode_raw = QPushButton("纯文本")
+        for m_id, mb in enumerate((self.btn_mode_list, self.btn_mode_raw)):
+            mb.setObjectName("pill_seg")
+            mb.setCheckable(True)
+            mb.setFixedHeight(28)
+            mb.setCursor(Qt.PointingHandCursor)
+            self.gloss_mode_group.addButton(mb, m_id)
+            crow.addWidget(mb)
+        self.btn_mode_list.setChecked(True)
         c_gl_l.addLayout(crow)
+
+        self.add_bar = QWidget()
+        add_row = QHBoxLayout(self.add_bar)
+        add_row.setContentsMargins(0, 0, 0, 0)
+        add_row.setSpacing(6)
+        self.ed_add_en = QLineEdit()
+        self.ed_add_en.setFixedHeight(30)
+        self.ed_add_en.setPlaceholderText("原文或易错词，如 turbine")
+        self.ed_add_zh = QLineEdit()
+        self.ed_add_zh.setFixedHeight(30)
+        self.ed_add_zh.setPlaceholderText("译名或正确写法，如 风机")
+        b_add = QPushButton("+ 添加")
+        b_add.setObjectName("btn_primary")
+        b_add.setFixedHeight(30)
+        b_add.setMinimumWidth(68)
+        b_add.setCursor(Qt.PointingHandCursor)
+        add_row.addWidget(self.ed_add_en, 1)
+        add_row.addWidget(self.ed_add_zh, 1)
+        add_row.addWidget(b_add)
+        c_gl_l.addWidget(self.add_bar)
+
+        self._syncing_gloss = False
+        self.gloss_stack = QStackedWidget()
+
+        self.tbl_gloss = QTableWidget(0, 3)
+        self.tbl_gloss.setObjectName("gloss_tbl")
+        self.tbl_gloss.setHorizontalHeaderLabels(["原文 / 易错词", "目标写法 / 译名", ""])
+        self.tbl_gloss.verticalHeader().setVisible(False)
+        self.tbl_gloss.setShowGrid(False)
+        self.tbl_gloss.setAlternatingRowColors(True)
+        self.tbl_gloss.setSelectionBehavior(QTableWidget.SelectRows)
+        hdr = self.tbl_gloss.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.Fixed)
+        self.tbl_gloss.setColumnWidth(2, 34)
+        self.tbl_gloss.cellChanged.connect(self._on_gloss_cell_changed)
+        self.gloss_stack.addWidget(self.tbl_gloss)
 
         self.ed_gloss = QPlainTextEdit(self._courses[idx]["glossary"])
         self.ed_gloss.setPlaceholderText(
@@ -2437,10 +2599,25 @@ class SettingsDialog(QDialog):
             "lab two / 实验二\n"
             "turbine 风机  blade 叶片  nacelle 机舱"
         )
-        c_gl_l.addWidget(self.ed_gloss, 1)
+        self.gloss_stack.addWidget(self.ed_gloss)
+        c_gl_l.addWidget(self.gloss_stack, 1)
         v2.addWidget(c_gl, 1)
 
-        tip3 = QLabel("一行一条。左边写容易听错的词，右边写希望纠正或翻译的写法。")
+        def _switch_gloss_mode(m_id: int):
+            self.gloss_stack.setCurrentIndex(m_id)
+            self.add_bar.setVisible(m_id == 0)
+            if m_id == 0:
+                self._load_gloss_table()
+            else:
+                lines = [ln for ln in self.ed_gloss.toPlainText().splitlines() if ln.strip()]
+                self.lab_gloss_cnt.setText(f"{len(lines)} 条")
+
+        self.gloss_mode_group.idClicked.connect(_switch_gloss_mode)
+        b_add.clicked.connect(self._add_gloss_term)
+        self.ed_add_zh.returnPressed.connect(self._add_gloss_term)
+        self._load_gloss_table()
+
+        tip3 = QLabel("支持表格直接编辑、双击单元格修改，或切到「纯文本」批量粘贴。")
         tip3.setObjectName("hint")
         tip3.setWordWrap(True)
         v2.addWidget(tip3)
@@ -2521,6 +2698,83 @@ class SettingsDialog(QDialog):
         except Exception:
             pass
 
+    def _parse_gloss_lines(self, text: str) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for raw in (text or "").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            lhs, rhs = s, ""
+            for sep in (" — ", "—", " / ", "／", "：", ": ", " - "):
+                if sep in s:
+                    a, b = s.split(sep, 1)
+                    lhs, rhs = a.strip(), b.strip()
+                    break
+            out.append((lhs, rhs))
+        return out
+
+    def _load_gloss_table(self):
+        rows = self._parse_gloss_lines(self.ed_gloss.toPlainText())
+        self._syncing_gloss = True
+        try:
+            self.tbl_gloss.setRowCount(0)
+            for r_idx, (lhs, rhs) in enumerate(rows):
+                self.tbl_gloss.insertRow(r_idx)
+                self.tbl_gloss.setRowHeight(r_idx, 32)
+                self.tbl_gloss.setItem(r_idx, 0, QTableWidgetItem(lhs))
+                self.tbl_gloss.setItem(r_idx, 1, QTableWidgetItem(rhs))
+                bd = QPushButton("×")
+                bd.setObjectName("row_del")
+                bd.setFixedSize(26, 24)
+                bd.setCursor(Qt.PointingHandCursor)
+                bd.clicked.connect(lambda _chk=False, btn=bd: self._del_gloss_by_btn(btn))
+                self.tbl_gloss.setCellWidget(r_idx, 2, bd)
+            self.lab_gloss_cnt.setText(f"{len(rows)} 条")
+        finally:
+            self._syncing_gloss = False
+
+    def _del_gloss_by_btn(self, btn: QPushButton):
+        for r in range(self.tbl_gloss.rowCount()):
+            if self.tbl_gloss.cellWidget(r, 2) is btn:
+                self._del_gloss_row(r)
+                return
+
+    def _del_gloss_row(self, row: int):
+        if 0 <= row < self.tbl_gloss.rowCount():
+            self.tbl_gloss.removeRow(row)
+            self._sync_gloss_from_table()
+
+    def _on_gloss_cell_changed(self, _r: int, _c: int):
+        if not getattr(self, "_syncing_gloss", False):
+            self._sync_gloss_from_table()
+
+    def _sync_gloss_from_table(self):
+        lines = []
+        for r in range(self.tbl_gloss.rowCount()):
+            it0 = self.tbl_gloss.item(r, 0)
+            it1 = self.tbl_gloss.item(r, 1)
+            a = (it0.text() if it0 else "").strip()
+            b = (it1.text() if it1 else "").strip()
+            if not a and not b:
+                continue
+            lines.append(f"{a} — {b}" if (a and b) else (a or b))
+        self.ed_gloss.setPlainText("\n".join(lines))
+        self.lab_gloss_cnt.setText(f"{len(lines)} 条")
+
+    def _add_gloss_term(self):
+        a = self.ed_add_en.text().strip()
+        b = self.ed_add_zh.text().strip()
+        if not a and not b:
+            return
+        line = f"{a} — {b}" if (a and b) else (a or b)
+        cur = self.ed_gloss.toPlainText().strip()
+        self.ed_gloss.setPlainText((cur + "\n" + line).strip())
+        self.ed_add_en.clear()
+        self.ed_add_zh.clear()
+        self.ed_add_en.setFocus()
+        self._load_gloss_table()
+        self.tbl_gloss.scrollToBottom()
+
     def _switch_course(self, idx: int):
         prev = getattr(self, "_cur_idx", None)
         if prev is not None and 0 <= prev < len(self._courses) and prev != idx:
@@ -2528,6 +2782,7 @@ class SettingsDialog(QDialog):
         if 0 <= idx < len(self._courses):
             self._cur_idx = idx
             self.ed_gloss.setPlainText(self._courses[idx]["glossary"])
+            self._load_gloss_table()
 
     def _new_course(self):
         name, ok = QInputDialog.getText(self, "新建课程", "课程名称（例如：机械设计）")
@@ -2545,6 +2800,7 @@ class SettingsDialog(QDialog):
         self.cb_course.blockSignals(False)
         self._cur_idx = len(self._courses) - 1
         self.ed_gloss.setPlainText("")
+        self._load_gloss_table()
 
     def _del_course(self):
         if len(self._courses) <= 1:
@@ -2561,6 +2817,7 @@ class SettingsDialog(QDialog):
         self.cb_course.blockSignals(False)
         self._cur_idx = self.cb_course.currentIndex()
         self.ed_gloss.setPlainText(self._courses[self._cur_idx]["glossary"])
+        self._load_gloss_table()
 
 
 _HALLUCINATIONS = {
@@ -3266,7 +3523,7 @@ class SummaryDialog(QDialog):
         b_copy = QPushButton("复制")
         b_terms = QPushButton("术语存进词表")
         b_export = QPushButton("导出")
-        m_export = QMenu(b_export)
+        m_export = _style_menu(QMenu(b_export))
         m_export.addAction("导出 Word (.docx)", self._export_word)
         m_export.addAction("导出 PDF (.pdf)", self._export_pdf)
         b_export.setMenu(m_export)
@@ -4235,19 +4492,20 @@ def main() -> int:
 
     tray = QSystemTrayIcon(app_icon, app)
     tray.setToolTip("课堂同传")
-    menu = QMenu()
+    menu = _style_menu(QMenu())
     act_toggle = menu.addAction("显示 / 隐藏字幕")
     act_pause = menu.addAction("开始 / 结束录音")
     menu.addSeparator()
-    act_settings = menu.addAction("设置…")
+    act_history = menu.addAction("历史记录")
+    act_player = menu.addAction("录音回放")
+    act_import = menu.addAction("导入外部逐字稿…")
     act_folder = menu.addAction("打开记录文件夹")
-    act_import = menu.addAction("导入外部记录（AudioScript 等导出的 md）…")
-    act_through = menu.addAction("鼠标穿透（锁定后只能用托盘解除）")
-    act_player = menu.addAction("录音回放…")
-    act_history = menu.addAction("历史记录…")
+    menu.addSeparator()
+    act_through = menu.addAction("鼠标穿透")
+    act_settings = menu.addAction("偏好设置…")
     act_through.setCheckable(True)
     menu.addSeparator()
-    act_quit = menu.addAction("退出")
+    act_quit = menu.addAction("退出 CaptiNote")
     tray.setContextMenu(menu)
     tray.show()
 
