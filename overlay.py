@@ -1418,12 +1418,40 @@ class Overlay(QWidget):
         self.scroll.setWidget(self.holder)
         lay.addWidget(self.scroll, 1)
 
-        self.draft = QLabel(self.card)
+        self._draft_follow = True
+        self._draft_prog_scroll = False
+
+        self.draft_box = QScrollArea(self.card)
+        self.draft_box.setObjectName("draft_box")
+        self.draft_box.setWidgetResizable(True)
+        self.draft_box.setFrameShape(QFrame.NoFrame)
+        self.draft_box.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.draft_box.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.draft_box.setVisible(False)
+        self.draft_box.setFixedHeight(0)
+        self.draft_box.viewport().setStyleSheet("background:transparent;")
+
+        self._draft_holder = QWidget()
+        self._draft_holder.setStyleSheet("background:transparent;")
+        dlay = QVBoxLayout(self._draft_holder)
+        dlay.setContentsMargins(9, 5, 6, 5)
+        dlay.setSpacing(0)
+
+        self.draft = QLabel(self._draft_holder)
         self.draft.setObjectName("draft")
         self.draft.setWordWrap(True)
         self.draft.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.draft.setVisible(False)
-        lay.addWidget(self.draft)
+        self.draft.setTextFormat(Qt.RichText)
+        self.draft.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        dlay.addWidget(self.draft)
+        self.draft_box.setWidget(self._draft_holder)
+        lay.addWidget(self.draft_box)
+
+        dsb = self.draft_box.verticalScrollBar()
+        dsb.rangeChanged.connect(self._on_draft_scroll_range)
+        dsb.sliderMoved.connect(self._on_draft_user_scroll)
+        dsb.sliderReleased.connect(self._on_draft_user_scroll_end)
+        dsb.valueChanged.connect(self._on_draft_scroll_value)
 
         sb = self.scroll.verticalScrollBar()
         sb.rangeChanged.connect(self._on_scroll_range)
@@ -1448,7 +1476,7 @@ class Overlay(QWidget):
         self._restyle()
         self.set_status("正在加载模型…", "#94a3b8")
         self._load_geometry()
-        for w in (self.card, self.status, self.scroll.viewport()):
+        for w in (self.card, self.status, self.scroll.viewport(), self.draft_box.viewport()):
             w.installEventFilter(self)
         self.btn_close.clicked.connect(self.close)
 
@@ -1500,6 +1528,12 @@ class Overlay(QWidget):
                     self._follow_bottom = False
                 elif ev.angleDelta().y() < 0:
                     QTimer.singleShot(0, self._on_user_scroll_end)
+                return False
+            if obj is self.draft_box.viewport():
+                if ev.angleDelta().y() > 0:
+                    self._draft_follow = False
+                elif ev.angleDelta().y() < 0:
+                    QTimer.singleShot(0, self._on_draft_user_scroll_end)
                 return False
 
         if et == QEvent.MouseButtonRelease:
@@ -1597,10 +1631,9 @@ class Overlay(QWidget):
             #draft  {{
                 color: {c['draft']};
                 font-size: {14*s:.0f}px;
-                background: {draft_bg};
-                border: 1px solid {draft_bd};
-                border-radius: 8px;
-                padding: 4px 9px;
+                background: transparent;
+                border: none;
+                padding: 0;
             }}
             #jump   {{
                 background: #2563EB;
@@ -1644,6 +1677,16 @@ class Overlay(QWidget):
                 "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
                 "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}"
             )
+        if getattr(self, "draft_box", None) is not None:
+            self.draft_box.setStyleSheet(
+                f"QScrollArea#draft_box{{background:{draft_bg};border:1px solid {draft_bd};border-radius:8px;}}"
+                "QScrollBar:vertical{width:4px;background:transparent;margin:4px 2px 4px 0;}"
+                f"QScrollBar::handle:vertical{{background:{sb_col};"
+                "border-radius:2px;min-height:18px;}"
+                f"QScrollBar::handle:vertical:hover{{background:{sb_hov};}}"
+                "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+                "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}"
+            )
         if getattr(self, "_shadow", None) is not None:
             r, g, b = (int(x) for x in c["shadow"].split(","))
             self._shadow.setColor(QColor(r, g, b, int(c["shadow_a"])))
@@ -1655,7 +1698,7 @@ class Overlay(QWidget):
             lbl.setText(self._html(en, zh))
         if getattr(self, "_entries", None):
             self._refresh_depths()
-        if getattr(self, "_last_draft", ("", "")) != ("", "") and getattr(self, "draft", None) is not None and self.draft.isVisible():
+        if getattr(self, "_last_draft", ("", "")) != ("", "") and getattr(self, "draft_box", None) is not None and self.draft_box.isVisible():
             self.set_draft(*self._last_draft)
 
     def set_theme(self, theme: str):
@@ -1665,7 +1708,7 @@ class Overlay(QWidget):
     # -- 布局 ---------------------------------------------------------------
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        if getattr(self, "_last_draft", ("", "")) != ("", "") and getattr(self, "draft", None) is not None and self.draft.isVisible():
+        if getattr(self, "_last_draft", ("", "")) != ("", "") and getattr(self, "draft_box", None) is not None and self.draft_box.isVisible():
             self.set_draft(*self._last_draft)
         self._place_fade()
         # 窗口窄了就把音量条收起来、状态文字换短版，避免控件挤在一起
@@ -1911,14 +1954,15 @@ class Overlay(QWidget):
         QTimer.singleShot(90, self._place_fade)
 
     def set_draft(self, en: str = "", zh: str = ""):
-        """正在说的那一句：动态按窗宽折行测高并保护正文区，说完升格成定稿。"""
+        """正在说的那一句：动态按窗宽折行测高并在独立滚动框内显示，说完升格成定稿。"""
         en = (en or "").strip().lstrip("…·⋯. ")
         zh = (_clean_draft_zh(zh) if getattr(self, "draft_zh", False) else "").lstrip("…·⋯. ")
         self._last_draft = (en, zh)
         if not en and not zh:
             self.draft.setText("")
-            self.draft.setVisible(False)
-            self.draft.setFixedHeight(0)
+            self.draft_box.setVisible(False)
+            self.draft_box.setFixedHeight(0)
+            self._draft_follow = True
             if getattr(self, "_follow_bottom", True):
                 QTimer.singleShot(0, self._scroll_bottom)
             return
@@ -1928,16 +1972,15 @@ class Overlay(QWidget):
         c = self._palette()
         en_px = max(10, round(11.0 * s))
         zh_px = max(12, round(13.5 * s))
-        box_w = self.draft.width() if self.draft.width() > 80 else max(180, self.card.width() - 32)
+        vp_w = self.draft_box.viewport().width()
+        box_w = vp_w if vp_w > 80 else max(180, self.card.width() - 32)
         text_w = max(140, box_w - 22)
-        en_per_line = max(16, int(text_w / max(6.0, en_px * 0.56)))
-        lim_en = max(22, en_per_line * (1 if zh else 2) - 2)
+        lim_en = 280
         if len(en) > lim_en:
             en = "…" + en[-lim_en:].lstrip()
-        else:
-            en = ("· " + en) if en else ""
-        zh_per_line = max(10, int(text_w / max(10.0, zh_px * 1.05)))
-        lim_zh = max(14, zh_per_line * 2 - 2)
+        elif en:
+            en = "· " + en
+        lim_zh = 180
         if len(zh) > lim_zh:
             zh = "…" + zh[-lim_zh:].lstrip()
         elif zh:
@@ -1960,9 +2003,12 @@ class Overlay(QWidget):
         doc.setHtml(body_html)
         doc.setTextWidth(text_w)
         text_h = int(doc.size().height() + 0.999)
-        max_h = min(84, max(36, int(self.height() * 0.30)))
-        self.draft.setFixedHeight(min(max_h, max(28, text_h + 12)))
-        self.draft.setVisible(True)
+        max_h = min(88, max(44, int(self.height() * 0.32)))
+        self.draft_box.setFixedHeight(min(max_h, max(30, text_h + 12)))
+        self.draft_box.setVisible(True)
+        if getattr(self, "_draft_follow", True):
+            QTimer.singleShot(0, self._scroll_draft_bottom)
+            QTimer.singleShot(40, self._scroll_draft_bottom)
         if getattr(self, "_follow_bottom", True):
             QTimer.singleShot(0, self._scroll_bottom)
             QTimer.singleShot(40, self._scroll_bottom)
@@ -2048,6 +2094,37 @@ class Overlay(QWidget):
         finally:
             self._prog_scroll = False
         self._place_fade()
+
+    def _scroll_draft_bottom(self):
+        dsb = self.draft_box.verticalScrollBar()
+        self._draft_prog_scroll = True
+        try:
+            dsb.setValue(dsb.maximum())
+        finally:
+            self._draft_prog_scroll = False
+
+    def _on_draft_scroll_range(self, _mn: int, _mx: int):
+        if getattr(self, "_draft_follow", True):
+            self._scroll_draft_bottom()
+
+    def _on_draft_scroll_value(self, val: int):
+        if getattr(self, "_draft_prog_scroll", False):
+            return
+        dsb = self.draft_box.verticalScrollBar()
+        if (dsb.maximum() - val) <= 16:
+            self._draft_follow = True
+
+    def _on_draft_user_scroll(self, val: int):
+        if getattr(self, "_draft_prog_scroll", False):
+            return
+        dsb = self.draft_box.verticalScrollBar()
+        self._draft_follow = (dsb.maximum() - val) <= 16
+
+    def _on_draft_user_scroll_end(self):
+        if getattr(self, "_draft_prog_scroll", False):
+            return
+        dsb = self.draft_box.verticalScrollBar()
+        self._draft_follow = (dsb.maximum() - dsb.value()) <= 16
         self._place_jump()
 
 
