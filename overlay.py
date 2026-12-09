@@ -407,6 +407,257 @@ class DeepSeek(Translator):
             return f"[翻译失败] {exc.__class__.__name__}"
 
 
+class SessionTopicTracker:
+    """课中自动认课 + 动态术语提取：零手动切换，同时隔离无关旧词表防止串课。"""
+
+    def __init__(
+        self,
+        key: str,
+        courses: list[dict] | None = None,
+        enabled: bool = True,
+        model: str = "deepseek-chat",
+        on_update=None,
+    ):
+        self.key = (key or "").strip()
+        self.courses = [dict(c) for c in (courses or []) if isinstance(c, dict)]
+        self.enabled = bool(enabled)
+        self.model = model
+        self.on_update = on_update
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._busy = False
+        self._utterances: list[tuple[str, str]] = []
+        self.topic = ""
+        self.matched_course = ""
+        self.dynamic_terms: list[str] = []
+        self._refreshes = 0
+        self._next_trigger = 3
+
+    def configure(
+        self,
+        *,
+        key: str | None = None,
+        courses: list[dict] | None = None,
+        enabled: bool | None = None,
+    ):
+        with self._lock:
+            if key is not None:
+                self.key = (key or "").strip()
+            if courses is not None:
+                self.courses = [dict(c) for c in courses if isinstance(c, dict)]
+            if enabled is not None:
+                self.enabled = bool(enabled)
+
+    def reset(
+        self,
+        *,
+        courses: list[dict] | None = None,
+        enabled: bool | None = None,
+    ):
+        with self._lock:
+            self._gen += 1
+            self._busy = False
+            self._utterances.clear()
+            self.topic = ""
+            self.matched_course = ""
+            self.dynamic_terms = []
+            self._refreshes = 0
+            self._next_trigger = 3
+            if courses is not None:
+                self.courses = [dict(c) for c in courses if isinstance(c, dict)]
+            if enabled is not None:
+                self.enabled = bool(enabled)
+
+    def observe(self, en: str, zh: str = ""):
+        en = (en or "").strip()
+        if not en:
+            return
+        with self._lock:
+            if not self.enabled or not self.key:
+                return
+            self._utterances.append((en, (zh or "").strip()))
+            if len(self._utterances) > 40:
+                self._utterances = self._utterances[-40:]
+            if (
+                len(self._utterances) < self._next_trigger
+                or self._refreshes >= 6
+                or self._busy
+            ):
+                return
+            self._busy = True
+            self._next_trigger = len(self._utterances) + 12
+            gen = self._gen
+            snap_utts = list(self._utterances[-12:])
+            snap_courses = [dict(c) for c in self.courses]
+            snap_topic = self.topic
+            snap_terms = list(self.dynamic_terms)
+            snap_key = self.key
+        threading.Thread(
+            target=self._run_detect,
+            args=(gen, snap_key, snap_utts, snap_courses, snap_topic, snap_terms),
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _merge_terms(existing: list[str], incoming: list[str], cap: int = 24) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for raw in list(existing) + list(incoming):
+            s = " ".join(str(raw or "").split()).strip()
+            if not s or len(s) < 2:
+                continue
+            head = re.split(r"\s*[—\-:|/（(]\s*", s, maxsplit=1)[0].strip().lower()
+            k = head or s.lower()
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(s)
+            if len(out) >= cap:
+                break
+        return out
+
+    @staticmethod
+    def compose_glossary(
+        topic: str,
+        dynamic_terms: list[str],
+        matched_course: str,
+        courses: list[dict],
+    ) -> str:
+        parts: list[str] = []
+        if topic:
+            parts.append(f"本节自动识别主题：{topic}")
+        if dynamic_terms:
+            parts.append("本节动态术语：\n" + "\n".join(dynamic_terms))
+        if matched_course:
+            for c in courses:
+                if (c.get("name") or "").strip() == matched_course:
+                    cg = (c.get("glossary") or "").strip()
+                    if cg:
+                        parts.append(f"匹配历史课程「{matched_course}」词表：\n{cg}")
+                    break
+        return "\n\n".join(parts)[:1800].strip()
+
+    def detect_now(
+        self,
+        utterances: list[tuple[str, str]],
+        *,
+        courses: list[dict] | None = None,
+        prev_topic: str = "",
+        prev_terms: list[str] | None = None,
+        key: str | None = None,
+    ) -> tuple[str, str, str]:
+        use_key = (key if key is not None else self.key).strip()
+        if not use_key or not utterances:
+            return "", "", ""
+        use_courses = [dict(c) for c in (courses if courses is not None else self.courses)]
+        catalog_lines: list[str] = []
+        valid_names: set[str] = set()
+        for c in use_courses:
+            nm = (c.get("name") or "").strip()
+            if not nm:
+                continue
+            valid_names.add(nm)
+            preview = " / ".join(
+                ln.strip() for ln in (c.get("glossary") or "").splitlines() if ln.strip()
+            )[:140]
+            catalog_lines.append(f"- {nm}: {preview}")
+        catalog_txt = "\n".join(catalog_lines) if catalog_lines else "（暂无已存课程）"
+        lines_txt = "\n".join(
+            f"- EN: {en}" + (f" | ZH: {zh}" if zh else "")
+            for en, zh in utterances[-12:]
+        )
+        prev_block = ""
+        if prev_topic or prev_terms:
+            prev_block = (
+                f"\n已有判断：{prev_topic}"
+                + (f"\n已有动态术语：{', '.join((prev_terms or [])[:12])}" if prev_terms else "")
+            )
+        body = json.dumps(
+            {
+                "model": self.model,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是课堂同传后台的课程识别助手。根据刚录到的几句课堂发言，判断本节课主题、老师姓名/口音、关键专有名词，并判断是否匹配已存课程。\n"
+                            '只输出 JSON：{"matched_course": "精确匹配的课程名或空字符串", '
+                            '"topic": "一句简明中文概括学科、课程内容和老师姓名(如有)", '
+                            '"terms": ["English — 中文", ...]}\n'
+                            "严格规则：\n"
+                            "1. 只有当发言内容明确属于某个已存课程时，matched_course 才填该课程的精确名称；"
+                            "学科不同或拿不准时必须返回空字符串 \"\"，严禁勉强匹配导致串课！\n"
+                            "2. terms 提取 4-15 个本节课最关键的专有名词、人名、课程缩写或识别容易听错的词（如老师名字）。\n"
+                            "3. topic 简明扼要，不超过 45 个汉字。"
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"已存课程列表：\n{catalog_txt}"
+                            f"{prev_block}\n\n"
+                            f"最近课堂发言：\n{lines_txt}"
+                        ),
+                    },
+                ],
+                "temperature": 0,
+                "stream": False,
+                "response_format": {"type": "json_object"},
+            }
+        ).encode()
+        req = urllib.request.Request(
+            "https://api.deepseek.com/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {use_key}"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.load(resp)
+        obj = json.loads(data["choices"][0]["message"]["content"])
+        matched = str(obj.get("matched_course") or "").strip()
+        if matched not in valid_names:
+            matched = ""
+        topic = str(obj.get("topic") or prev_topic or "").strip()
+        raw_terms = [str(x).strip() for x in (obj.get("terms") or []) if str(x).strip()]
+        merged_terms = self._merge_terms(prev_terms or [], raw_terms)
+        combined = self.compose_glossary(topic, merged_terms, matched, use_courses)
+        with self._lock:
+            self.topic = topic
+            self.matched_course = matched
+            self.dynamic_terms = merged_terms
+        return combined, matched, topic
+
+    def _run_detect(
+        self,
+        gen: int,
+        key: str,
+        utts: list[tuple[str, str]],
+        courses: list[dict],
+        prev_topic: str,
+        prev_terms: list[str],
+    ):
+        combined = ""
+        matched = ""
+        topic = ""
+        terms_count = 0
+        ok = False
+        try:
+            combined, matched, topic = self.detect_now(
+                utts, courses=courses, prev_topic=prev_topic, prev_terms=prev_terms, key=key
+            )
+            ok = True
+        except Exception as exc:
+            _log(f"自动认课失败 {exc.__class__.__name__}")
+        with self._lock:
+            stale = self._gen != gen
+            self._busy = False
+            if ok and not stale:
+                self._refreshes += 1
+                terms_count = len(self.dynamic_terms)
+        if ok and not stale:
+            _log(f"自动认课：{matched or '动态新课'} | {topic}（术语 {terms_count} 条）")
+            if self.on_update:
+                self.on_update(combined, matched, topic)
+
+
 # --------------------------------------------------------------------------- #
 # 断句
 # --------------------------------------------------------------------------- #
@@ -2695,6 +2946,9 @@ class SettingsDialog(QDialog):
         v2.addWidget(t2)
 
         c_gl, c_gl_l = _make_card("按课程管理词表")
+        self.cb_auto_gloss = QCheckBox("自动认课与动态术语（推荐：免手动切换、防串课）")
+        self.cb_auto_gloss.setChecked(bool(self._cfg.get("auto_glossary", True)))
+        c_gl_l.addWidget(self.cb_auto_gloss)
         self._courses = [dict(c) for c in (self._cfg.get("courses") or [])]
         if not self._courses:
             self._courses = [{"name": "默认课程",
@@ -2874,6 +3128,7 @@ class SettingsDialog(QDialog):
             (c["glossary"] for c in self._courses if c["name"] == name), cfg["glossary"])
         cfg["lock_size"] = self.cb_lock.isChecked()
         cfg["draft_zh"] = self.cb_draft_zh.isChecked()
+        cfg["auto_glossary"] = self.cb_auto_gloss.isChecked()
         cfg["font_scale"] = [0.85, 1.0, 1.15, 1.35][self.cb_font.currentIndex()]
         cfg["max_lines"] = int(self.cb_lines.currentData())
         cfg["opacity"] = [70, 80, 90, 100][self.cb_opacity.currentIndex()]
@@ -4299,6 +4554,7 @@ def main() -> int:
     rec = Recognizer(_resolve_model(args.model), args.threads, args.prompt,
                      language=_cfg1.get("language", "en"),
                      engine=_cfg1.get("asr_engine", "parakeet"))
+    _auto_gl = bool(cfg.get("auto_glossary", True))
     if args.translator == "local":
         factory = lambda: LocalMarian()
     elif args.translator == "mymemory":
@@ -4306,12 +4562,23 @@ def main() -> int:
     elif args.translator == "deepseek":
         factory = lambda: DeepSeek(
             args.key,
-            glossary=_active_glossary(cfg),
+            glossary=("" if _auto_gl else _active_glossary(cfg)),
             target=cfg.get("target_lang", "zh"),
         )
     else:
         factory = lambda: Translator()
     tr = TranslatorWorker(factory)
+
+    def _on_topic_update(gl: str, _matched: str, _topic: str):
+        if isinstance(tr.tr, DeepSeek):
+            tr.tr.glossary = gl
+
+    topic_tracker = SessionTopicTracker(
+        args.key if args.translator == "deepseek" else "",
+        courses=cfg.get("courses") or [],
+        enabled=_auto_gl,
+        on_update=_on_topic_update,
+    )
 
     # 草稿专用的本地翻译线程（不进 API、不花钱、不走外部兜底）
     draft_tr = TranslatorWorker(
@@ -4355,6 +4622,8 @@ def main() -> int:
         win.show_text(o, t)
         if session is not None:
             session.write_line(o, t)
+        if state.get("recording"):
+            topic_tracker.observe(o, t)
 
     bridge.asr_done.connect(tr.submit)
     bridge.mt_done.connect(_show)
@@ -4401,17 +4670,28 @@ def main() -> int:
         win._restyle()
         win._refresh_depths()
 
+        topic_tracker.configure(
+            key=(new.get("api_key", "") if new.get("translator") == "deepseek" else ""),
+            courses=new.get("courses") or [],
+            enabled=bool(new.get("auto_glossary", True)),
+        )
+
         if (
             new.get("translator") != old.get("translator")
             or new.get("api_key") != old.get("api_key")
             or _active_glossary(new) != _active_glossary(old)
+            or bool(new.get("auto_glossary", True)) != bool(old.get("auto_glossary", True))
         ):
             t = new.get("translator")
             if t == "mymemory":
                 tr.reload(lambda: MyMemory())
             elif t == "deepseek" and new.get("api_key"):
+                _ag = bool(new.get("auto_glossary", True))
                 tr.reload(
-                    lambda: DeepSeek(new["api_key"], glossary=_active_glossary(new))
+                    lambda: DeepSeek(
+                        new["api_key"],
+                        glossary=("" if _ag else _active_glossary(new)),
+                    )
                 )
             elif t == "local":
                 tr.reload(lambda: LocalMarian())
@@ -4467,6 +4747,11 @@ def main() -> int:
         nonlocal session
         if state["recording"]:
             return
+        _rcfg = _load_config()
+        _ag = bool(_rcfg.get("auto_glossary", True))
+        topic_tracker.reset(courses=_rcfg.get("courses") or [], enabled=_ag)
+        if isinstance(tr.tr, DeepSeek):
+            tr.tr.glossary = "" if _ag else _active_glossary(_rcfg)
         session = Session()
 
         # 草稿链路：本地流式识别 + 本地翻译（不花钱、不上网）

@@ -11,6 +11,7 @@
   "font_scale": 1.0,
   "max_lines": 0,
   "draft_zh": true,
+  "auto_glossary": true,
   "opacity": 100,
   "courses": [
     {
