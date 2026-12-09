@@ -171,7 +171,7 @@ class MyMemory(Translator):
 
 
 def _clean_draft_zh(text: str) -> str:
-    """过滤 Marian 解码死循环或无法渲染的私有区/替换字符，避免草稿出现 □□□。"""
+    """过滤 Marian 解码死循环或无法渲染的私有区/替换字符，避免草稿出现 □□□ 或刷屏复读。"""
     s = "".join(
         ch for ch in (text or "")
         if (
@@ -185,6 +185,21 @@ def _clean_draft_zh(text: str) -> str:
     s = " ".join(s.split()).strip()
     if re.search(r"(.)\1{5,}", s):
         return ""
+    m = re.search(r"(.{1,16}?)(?:[\s,，。、·]*\1){3,}", s)
+    if m:
+        prefix = s[:m.start()].strip(" ,，。、·")
+        if len(prefix) >= 4:
+            s = prefix
+        else:
+            return ""
+    if len(s) >= 24:
+        toks = s.split()
+        if len(toks) >= 6:
+            counts: dict[str, int] = {}
+            for tok in toks:
+                counts[tok] = counts.get(tok, 0) + 1
+            if max(counts.values()) / len(toks) >= 0.60:
+                return ""
     return s
 
 
@@ -242,13 +257,22 @@ class LocalMarian(Translator):
         past = dict(zip(self._dec_out, out[1:]))
 
         got: list[int] = []
+        max_steps = min(96, max(24, len(ids) * 3))
         nxt = int(np.argmax(logits[0, -1]))
-        for _ in range(96):
+        for _ in range(max_steps):
             if nxt == self.eos:
                 break
-            if len(got) >= 2 and got[-1] == nxt and got[-2] == nxt:
+            cand = got + [nxt]
+            if len(cand) >= 3 and cand[-1] == cand[-2] == cand[-3]:
+                got = got[:-2]
                 break
-            if len(got) >= 6 and got[-2:] == got[-4:-2] == got[-6:-4]:
+            dup_n = 0
+            for n in range(2, 9):
+                if len(cand) >= 3 * n and cand[-n:] == cand[-2 * n:-n] == cand[-3 * n:-2 * n]:
+                    dup_n = n
+                    break
+            if dup_n:
+                got = cand[:-2 * dup_n]
                 break
             got.append(nxt)
             feed = {
@@ -267,7 +291,7 @@ class LocalMarian(Translator):
         return _clean_draft_zh(self.tok.decode(got, skip_special_tokens=True).strip())
 
     def translate(self, text: str, context: str = "") -> str:
-        if not text.strip():
+        if len((text or "").strip()) < 3:
             return ""
         out = self._run(text)
         for bad, good in self.gloss.items():
@@ -295,7 +319,7 @@ class DeepSeek(Translator):
             return ""
         return (
             "\n本课已知背景与词表（识别可能听错，纠错时优先往这些词上靠）：\n"
-            + self.glossary[:1200]
+            + self.glossary[:1800]
         )
 
     def translate_rich(self, text: str, context: str = "") -> tuple[str, str]:
@@ -412,6 +436,7 @@ class VadSegmenter:
         self.pre_n = SR * pre_roll_ms // 1000
         self.silence_n = SR * silence_ms // 1000
         self.max_n = SR * max_ms // 1000
+        self.hard_max_n = max(self.max_n, int(float(_cfg.get("seg_hard_max_s", 14)) * SR))
         self.speaking = False
         self.seg: list[np.ndarray] = []
         self.seg_len = 0
@@ -460,10 +485,12 @@ class VadSegmenter:
         self.seg_len += len(block)
         self.silence = 0 if prob > 0.30 else self.silence + len(block)
 
-        if self.silence >= self.silence_n or self.seg_len >= self.max_n:
-            # 短段快出字；上下文由滑动窗口补足，见 submit(ctx=...)
-            if self.seg_len >= self.min_n:
+        if self.seg_len >= self.min_n and self.silence >= self.silence_n:
+            return self._emit()
+        if self.seg_len >= self.max_n:
+            if self.seg_len >= self.hard_max_n or self.silence >= SR // 5 or prob <= 0.35:
                 return self._emit()
+        elif self.silence >= self.silence_n:
             self.silence = 0
         return None
 
@@ -776,8 +803,12 @@ class Recognizer:
 
 
 class TranslatorWorker:
-    def __init__(self, factory):
+    def __init__(self, factory, *, allow_fallback: bool = True,
+                 latest_only: bool = False, max_queue: int = 16):
         self.factory = factory
+        self.allow_fallback = allow_fallback
+        self.latest_only = latest_only
+        self.max_queue = max(1, int(max_queue))
         self.tr = None
         self.error: str | None = None
         self.ready = threading.Event()
@@ -787,7 +818,15 @@ class TranslatorWorker:
         threading.Thread(target=self._work, daemon=True).start()
 
     def submit(self, text: str):
-        if self.jobs.qsize() < 3:
+        if self.latest_only:
+            while True:
+                try:
+                    self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+            self.jobs.put(text)
+            return
+        if self.jobs.qsize() < self.max_queue:
             self.jobs.put(text)
 
     def reload(self, factory):
@@ -810,19 +849,25 @@ class TranslatorWorker:
                 if self.on_text:
                     self.on_text(text, f"[翻译不可用] {self.error or ''}")
                 continue
-            ctx = " | ".join(f"{e} → {z}" for e, z in self.history[-4:])
+            ctx = " | ".join(f"{e} → {z}" for e, z in self.history[-6:])
             fixed, out = text, ""
             rich = getattr(self.tr, "translate_rich", None)
-            try:
-                if rich is not None:
-                    fixed, out = rich(text, ctx)
-                else:
-                    out = self.tr.translate(text, ctx)
-            except Exception:
-                out = ""
-                fixed = text
-            # 主引擎挂了或者返回失败串，自动换免费引擎兜底
-            if (not out) or out.startswith("[翻译失败"):
+            attempts = 2 if (self.allow_fallback and rich is not None) else 1
+            for attempt in range(attempts):
+                try:
+                    if rich is not None:
+                        fixed, out = rich(text, ctx)
+                    else:
+                        out = self.tr.translate(text, ctx)
+                    if out and not out.startswith("[翻译失败"):
+                        break
+                except Exception:
+                    out = ""
+                    fixed = text
+                if attempt + 1 < attempts:
+                    time.sleep(0.4)
+            # 主引擎挂了或者返回失败串，自动换免费引擎兜底（草稿本地链不走外部兜底）
+            if self.allow_fallback and ((not out) or out.startswith("[翻译失败")):
                 try:
                     if getattr(self, "_fb", None) is None:
                         self._fb = MyMemory()
@@ -834,9 +879,11 @@ class TranslatorWorker:
                     _log(f"翻译兜底也失败 {exc.__class__.__name__}")
             if out and self.on_text:
                 self.history.append((fixed, out))
-                if len(self.history) > 10:
+                if len(self.history) > 12:
                     self.history.pop(0)
                 self.on_text(fixed, out)
+            elif (not out) and (not self.allow_fallback) and self.on_text:
+                self.on_text(fixed, "")
 
 
 class FadeOut(QWidget):
@@ -2631,6 +2678,9 @@ class SettingsDialog(QDialog):
         w_row.addWidget(self.cb_lock, 1)
         w_row.addWidget(btn_remember)
         c_win_l.addLayout(w_row)
+        self.cb_draft_zh = QCheckBox("草稿实时中文翻译（本地模型，关闭后草稿仅显示英文）")
+        self.cb_draft_zh.setChecked(bool(self._cfg.get("draft_zh", True)))
+        c_win_l.addWidget(self.cb_draft_zh)
         v1.addWidget(c_win)
         v1.addStretch(1)
         self.stack.addWidget(p1)
@@ -2823,6 +2873,7 @@ class SettingsDialog(QDialog):
         cfg["glossary"] = next(
             (c["glossary"] for c in self._courses if c["name"] == name), cfg["glossary"])
         cfg["lock_size"] = self.cb_lock.isChecked()
+        cfg["draft_zh"] = self.cb_draft_zh.isChecked()
         cfg["font_scale"] = [0.85, 1.0, 1.15, 1.35][self.cb_font.currentIndex()]
         cfg["max_lines"] = int(self.cb_lines.currentData())
         cfg["opacity"] = [70, 80, 90, 100][self.cb_opacity.currentIndex()]
@@ -4203,6 +4254,7 @@ def main() -> int:
     win.font_scale = float(_cfg0.get("font_scale", 1.0))
     win.max_lines = int(_cfg0.get("max_lines", 0))
     win.opacity = int(_cfg0.get("opacity", 100))
+    win.draft_zh = bool(_cfg0.get("draft_zh", True))
     win.set_theme(_cfg0.get("theme", "dark"))
 
     if args.dialog_shot:
@@ -4261,12 +4313,15 @@ def main() -> int:
         factory = lambda: Translator()
     tr = TranslatorWorker(factory)
 
-    # 草稿专用的本地翻译线程（不进 API、不花钱）
-    draft_tr = TranslatorWorker(lambda: LocalMarian())
+    # 草稿专用的本地翻译线程（不进 API、不花钱、不走外部兜底）
+    draft_tr = TranslatorWorker(
+        lambda: LocalMarian(), allow_fallback=False, latest_only=True
+    )
 
     def _on_draft(en: str, zh: str):
         state["drafts"] = state.get("drafts", 0) + 1
         if not zh:
+            state["last_zh"] = ""
             bridge.draft.emit(en, "")
             return
         now_t = time.time()
@@ -4342,6 +4397,7 @@ def main() -> int:
         win.font_scale = float(new.get("font_scale", 1.0))
         win.max_lines = int(new.get("max_lines", 0))
         win.opacity = int(new.get("opacity", 100))
+        win.draft_zh = bool(new.get("draft_zh", True))
         win._restyle()
         win._refresh_depths()
 
@@ -4401,6 +4457,12 @@ def main() -> int:
 
     holder = {"dir": None, "transcript": ""}
 
+    def _submit_draft(en: str):
+        if not getattr(win, "draft_zh", True):
+            bridge.draft.emit(en, "")
+            return
+        state["draft_tr"].submit(en)
+
     def _start_rec() -> None:
         nonlocal session
         if state["recording"]:
@@ -4411,7 +4473,7 @@ def main() -> int:
         try:
             if state.get("draft") is None:
                 state["draft"] = DraftStreamer()
-                state["draft"].on_draft = state["draft_tr"].submit
+                state["draft"].on_draft = _submit_draft
             else:
                 state["draft"].reset()
         except Exception:
