@@ -34,19 +34,17 @@ import sounddevice as sd
 from faster_whisper import WhisperModel
 from faster_whisper.audio import decode_audio
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal, QSize
-from PySide6.QtGui import QColor, QCursor, QIcon, QLinearGradient, QPainter
+from PySide6.QtCore import QAbstractNativeEventFilter, QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal, QSize
+from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QFrame,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -1034,6 +1032,21 @@ def llm_translate_batch(lines: list[str], key: str, glossary: str = "") -> list[
     return [str(x) for x in arr]
 
 
+def _compact_transcript(text: str, max_chars: int = 45000) -> str:
+    """长课记录压缩：保留全部时间戳与英文原文，避免 90 分钟课程后半截被截断。"""
+    if len(text) <= 14000:
+        return text
+    lines = []
+    for raw in text.splitlines():
+        m = re.match(r"^(\[\d{1,2}:\d{2}\])\s*\*\*(.+?)\*\*\s*$", raw.strip())
+        if m:
+            lines.append(f"{m.group(1)} {m.group(2).strip()}")
+    if len(lines) >= 3:
+        compact = "\n".join(lines)
+        return compact[:max_chars]
+    return text[:max_chars]
+
+
 def llm_summary(text: str, key: str, target: str = "zh") -> dict:
     lang = "中文" if target == "zh" else "English"
     body = json.dumps(
@@ -1058,7 +1071,7 @@ def llm_summary(text: str, key: str, target: str = "zh") -> dict:
                         '"terms": [{"en": "English term", "zh": "中文"}]}\n'
                         "时间轴按内容分 3-5 段，用记录里的时间戳；sections 2-4 栏；"
                         "todos 没有就空数组；terms 抽 10-20 个本节课的关键术语/生词。\n\n"
-                        + text[:14000]
+                        + _compact_transcript(text, 45000)
                     ),
                 },
             ],
@@ -1069,7 +1082,7 @@ def llm_summary(text: str, key: str, target: str = "zh") -> dict:
         data=body,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=60) as resp:
         data = json.load(resp)
     return json.loads(data["choices"][0]["message"]["content"])
 
@@ -1087,7 +1100,7 @@ def llm_qa(key: str, transcript: str, summary: str, question: str) -> str:
                 {
                     "role": "user",
                     "content": (
-                        f"纪要：\n{summary[:4000]}\n\n双语记录：\n{transcript[:9000]}\n\n"
+                        f"纪要：\n{summary[:6000]}\n\n课堂记录：\n{_compact_transcript(transcript, 36000)}\n\n"
                         f"问题：{question}"
                     ),
                 },
@@ -1099,7 +1112,7 @@ def llm_qa(key: str, transcript: str, summary: str, question: str) -> str:
         data=body,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with urllib.request.urlopen(req, timeout=35) as resp:
         data = json.load(resp)
     return data["choices"][0]["message"]["content"].strip()
 
@@ -1223,6 +1236,30 @@ def _style_menu(m: QMenu) -> QMenu:
     m.setAttribute(Qt.WA_TranslucentBackground, True)
     m.setStyleSheet(MENU_QSS)
     return m
+
+
+SLIDER_QSS = """
+QSlider::groove:horizontal {
+    height: 5px;
+    background: #E5E7EB;
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: #2563EB;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #FFFFFF;
+    border: 2px solid #2563EB;
+    width: 12px;
+    height: 12px;
+    margin: -5px 0;
+    border-radius: 7px;
+}
+QSlider::handle:horizontal:hover {
+    background: #EFF6FF;
+}
+"""
 
 
 
@@ -2912,31 +2949,46 @@ class InlinePlayer(QWidget):
         self._pos = 0
         self._playing = False
         self._stream = None
+        self._speeds = [1.0, 1.25, 1.5, 2.0]
+        self._speed_idx = 0
+        self._speed = 1.0
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
         self.btn = QPushButton("▶")
-        self.btn.setFixedWidth(46)
+        self.btn.setFixedWidth(44)
+        self.btn.setStyleSheet(
+            "QPushButton { background:#2563EB; color:#FFFFFF; border:none; "
+            "border-radius:8px; padding:5px 0; font-weight:600; }"
+            "QPushButton:hover { background:#1D4ED8; }"
+            "QPushButton:disabled { background:#93C5FD; }"
+        )
         self.back = QPushButton("−10s")
         self.fwd = QPushButton("+10s")
+        self.btn_speed = QPushButton("1.0×")
+        self.btn_speed.setMinimumWidth(56)
+        self.btn_speed.setStyleSheet("QPushButton { padding: 5px 10px; }")
         self.slider = QSlider(Qt.Horizontal)
+        self.slider.setStyleSheet(SLIDER_QSS)
         self.lab = QLabel("加载录音中…")
         self.lab.setStyleSheet("color:#6B7280;font-size:12px;")
         self.lab.setMinimumWidth(96)
-        for w in (self.btn, self.back, self.fwd, self.slider):
+        for w in (self.btn, self.back, self.fwd, self.btn_speed, self.slider):
             w.setEnabled(False)
 
         lay.addWidget(self.btn)
         lay.addWidget(self.back)
         lay.addWidget(self.fwd)
+        lay.addWidget(self.btn_speed)
         lay.addWidget(self.slider, 1)
         lay.addWidget(self.lab)
 
         self.btn.clicked.connect(self.toggle)
         self.back.clicked.connect(lambda: self.seek(self._pos / SR - 10))
         self.fwd.clicked.connect(lambda: self.seek(self._pos / SR + 10))
+        self.btn_speed.clicked.connect(self._cycle_speed)
         self.slider.sliderMoved.connect(lambda v: self.seek(v / 1000.0))
 
         QTimer(self, timeout=self._tick).start(250)
@@ -2970,7 +3022,7 @@ class InlinePlayer(QWidget):
             dur = len(self._data) / SR
             self.slider.setRange(0, max(1, int(dur * 1000)))
             self.lab.setText("00:00 / " + _fmt_time(dur))
-            for w in (self.btn, self.back, self.fwd, self.slider):
+            for w in (self.btn, self.back, self.fwd, self.btn_speed, self.slider):
                 w.setEnabled(True)
         except Exception as exc:
             _log(f"内嵌回放加载失败 {exc.__class__.__name__}: {exc}")
@@ -3016,17 +3068,33 @@ class InlinePlayer(QWidget):
             self._playing = False
             self.btn.setText("▶")
 
+    def _cycle_speed(self):
+        self._speed_idx = (self._speed_idx + 1) % len(self._speeds)
+        self._speed = self._speeds[self._speed_idx]
+        self.btn_speed.setText(f"{self._speed:g}×" if self._speed != 1.0 else "1.0×")
+
     def _cb(self, outdata, frames, t, status):
         if not self._playing or self._data is None:
             outdata.fill(0)
             return
-        end = min(len(self._data), self._pos + frames)
-        chunk = self._data[self._pos:end]
-        outdata[:len(chunk), 0] = chunk
-        if len(chunk) < frames:
-            outdata[len(chunk):, 0] = 0
+        if self._speed == 1.0:
+            end = min(len(self._data), self._pos + frames)
+            chunk = self._data[self._pos:end]
+            outdata[:len(chunk), 0] = chunk
+            if len(chunk) < frames:
+                outdata[len(chunk):, 0] = 0
+                self._playing = False
+            self._pos = end
+            return
+        idx = self._pos + (np.arange(frames, dtype=np.float32) * self._speed).astype(np.int64)
+        valid = idx[idx < len(self._data)]
+        n = len(valid)
+        if n > 0:
+            outdata[:n, 0] = self._data[valid]
+            self._pos = int(valid[-1]) + 1
+        if n < frames:
+            outdata[n:, 0] = 0
             self._playing = False
-        self._pos = end
 
     def seek(self, sec):
         if self._data is None:
@@ -3048,23 +3116,45 @@ class HistoryDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("历史记录")
-        self.setWindowFlags(self.windowFlags() | Qt.Tool)
-        self.resize(600, 470)
+        self.setStyleSheet("QDialog { background: #F5F7FA; }")
+        self.resize(640, 500)
         self._rows = []
+        self._all_dirs: list[str] = []
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(12)
 
+        top = QHBoxLayout()
+        top.setSpacing(10)
         self.lab_head = QLabel("课堂记录")
-        self.lab_head.setStyleSheet("font-size:15px;font-weight:600;color:#111827;")
-        lay.addWidget(self.lab_head)
+        self.lab_head.setStyleSheet("font-size:16px;font-weight:700;color:#111827;")
+        self.lab_count = QLabel("0 条")
+        self.lab_count.setStyleSheet(
+            "background:#E5E7EB;color:#4B5563;border-radius:10px;"
+            "padding:2px 8px;font-size:11px;font-weight:600;"
+        )
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("搜索课程标题…")
+        self.ed_search.setClearButtonEnabled(True)
+        self.ed_search.setFixedHeight(30)
+        self.ed_search.setFixedWidth(210)
+        self.ed_search.setStyleSheet(
+            "QLineEdit { background:#FFFFFF; border:1px solid #D1D5DB; border-radius:8px; "
+            "padding:0 10px; font-size:12px; }"
+            "QLineEdit:focus { border-color:#2563EB; }"
+        )
+        top.addWidget(self.lab_head)
+        top.addWidget(self.lab_count)
+        top.addStretch(1)
+        top.addWidget(self.ed_search)
+        lay.addLayout(top)
 
         self.lst = QListWidget()
         self.lst.setStyleSheet("""
-            QListWidget { border:1px solid #E5E7EB; border-radius:10px;
+            QListWidget { border:1px solid #E6EAF0; border-radius:12px;
                           background:#FFFFFF; padding:6px; }
-            QListWidget::item { border-radius:8px; margin:3px 2px; }
+            QListWidget::item { border-radius:8px; margin:2px 2px; }
             QListWidget::item:selected { background:#EFF6FF; }
             QListWidget::item:hover { background:#F9FAFB; }
         """)
@@ -3084,6 +3174,7 @@ class HistoryDialog(QDialog):
         self.btn_close = QPushButton("关闭")
         for b in (self.btn_sum, self.btn_regen, self.btn_play, self.btn_dir, self.btn_del, self.btn_close):
             b.setMinimumHeight(32)
+            b.setCursor(Qt.PointingHandCursor)
             b.setStyleSheet("""
                 QPushButton { background:#FFFFFF; border:1px solid #D1D5DB;
                               border-radius:8px; padding:6px 14px; font-size:13px; }
@@ -3114,6 +3205,7 @@ class HistoryDialog(QDialog):
         self.btn_regen.clicked.connect(self._regen)
         self.lst.itemDoubleClicked.connect(lambda _i: self._summary())
         self.lst.currentRowChanged.connect(lambda _r: self._sync_buttons())
+        self.ed_search.textChanged.connect(lambda _t: self._apply_filter())
 
         try:
             if BRIDGE is not None:
@@ -3129,6 +3221,15 @@ class HistoryDialog(QDialog):
         base = os.path.join(ROOT, "recordings")
         dirs = [d for d in glob.glob(os.path.join(base, "*")) if os.path.isdir(d)]
         dirs.sort(key=lambda d: os.path.getmtime(d), reverse=True)
+        self._all_dirs = dirs
+        self._apply_filter()
+
+    def _apply_filter(self):
+        q = self.ed_search.text().strip().lower() if hasattr(self, "ed_search") else ""
+        self.lst.clear()
+        self._rows.clear()
+        dirs = [d for d in self._all_dirs if not q or q in os.path.basename(d).lower()]
+        self.lab_count.setText(f"{len(dirs)} 条" if not q else f"{len(dirs)}/{len(self._all_dirs)} 条")
         for d in dirs:
             name = os.path.basename(d)
             try:
@@ -3170,6 +3271,7 @@ class HistoryDialog(QDialog):
             self.lst.setItemWidget(item, w)
             self._rows.append(d)
         if not self._rows:
+            self.lab_empty.setText("没有匹配的记录" if q else "还没有记录。点「开始」录一节课，这里就会出现。")
             self.lab_empty.show()
         else:
             self.lab_empty.hide()
@@ -3299,42 +3401,67 @@ class PlayerDialog(QDialog):
     def __init__(self, parent, folder: str):
         super().__init__(parent)
         self.setWindowTitle("录音回放")
-        self.setWindowFlags(self.windowFlags() | Qt.Tool)
-        self.resize(520, 150)
+        self.setStyleSheet("QDialog { background: #F5F7FA; } #pcard { background:#FFFFFF; border:1px solid #E6EAF0; border-radius:12px; }")
+        self.resize(520, 180)
         self._folder = folder
         self._data = None
         self._pos = 0
         self._playing = False
         self._stream = None
+        self._speeds = [1.0, 1.25, 1.5, 2.0]
+        self._speed_idx = 0
+        self._speed = 1.0
 
-        lay = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        card = QFrame()
+        card.setObjectName("pcard")
+        outer.addWidget(card)
+
+        lay = QVBoxLayout(card)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(10)
 
         self.lab_title = QLabel(os.path.basename(folder.rstrip("\\/")) or "录音")
-        self.lab_title.setStyleSheet("font-size:14px;font-weight:600;")
+        self.lab_title.setStyleSheet("font-size:15px;font-weight:700;color:#111827;")
         lay.addWidget(self.lab_title)
 
         row = QHBoxLayout()
+        row.setSpacing(6)
         self.btn_play = QPushButton("▶ 播放")
         self.btn_play.setFixedWidth(88)
+        self.btn_play.setStyleSheet(
+            "QPushButton { background:#2563EB; color:#FFFFFF; border:none; "
+            "border-radius:8px; padding:6px 12px; font-weight:600; }"
+            "QPushButton:hover { background:#1D4ED8; }"
+            "QPushButton:disabled { background:#93C5FD; }"
+        )
         self.btn_back = QPushButton("−10s")
         self.btn_fwd = QPushButton("+10s")
+        self.btn_speed = QPushButton("1.0×")
+        self.btn_speed.setMinimumWidth(60)
+        self.btn_speed.setStyleSheet("QPushButton { padding: 6px 10px; }")
+        self.lab_time = QLabel("加载录音中…")
+        self.lab_time.setStyleSheet("color:#6B7280;font-size:12px;")
+        for w in (self.btn_play, self.btn_back, self.btn_fwd, self.btn_speed):
+            w.setEnabled(False)
         row.addWidget(self.btn_play)
         row.addWidget(self.btn_back)
         row.addWidget(self.btn_fwd)
+        row.addWidget(self.btn_speed)
+        row.addStretch(1)
+        row.addWidget(self.lab_time)
         lay.addLayout(row)
 
         self.slider = QSlider(Qt.Horizontal)
+        self.slider.setStyleSheet(SLIDER_QSS)
+        self.slider.setEnabled(False)
         lay.addWidget(self.slider)
-
-        self.lab_time = QLabel("00:00 / 00:00")
-        self.lab_time.setStyleSheet("color:#6B7280;font-size:12px;")
-        lay.addWidget(self.lab_time)
 
         self.btn_play.clicked.connect(self._toggle)
         self.btn_back.clicked.connect(lambda: self._seek(self._pos / SR - 10))
         self.btn_fwd.clicked.connect(lambda: self._seek(self._pos / SR + 10))
+        self.btn_speed.clicked.connect(self._cycle_speed)
         self.slider.sliderMoved.connect(lambda v: self._seek(v / 1000.0))
 
         QTimer(self, timeout=self._tick).start(250)
@@ -3370,6 +3497,8 @@ class PlayerDialog(QDialog):
             self.slider.setRange(0, max(1, int(dur * 1000)))
             self.lab_time.setText("00:00 / " + _fmt_time(dur))
             self.lab_title.setText(f"{os.path.basename(self._folder.rstrip(chr(92)+chr(47)))}　{dur/60:.1f} 分钟")
+            for w in (self.btn_play, self.btn_back, self.btn_fwd, self.btn_speed, self.slider):
+                w.setEnabled(True)
         except Exception as exc:
             _log(f"回放加载失败 {exc.__class__.__name__}: {exc}")
             self.lab_time.setText(f"加载失败：{exc.__class__.__name__}")
@@ -3401,17 +3530,33 @@ class PlayerDialog(QDialog):
             self._playing = False
             self.btn_play.setText("▶ 播放")
 
+    def _cycle_speed(self):
+        self._speed_idx = (self._speed_idx + 1) % len(self._speeds)
+        self._speed = self._speeds[self._speed_idx]
+        self.btn_speed.setText(f"{self._speed:g}×" if self._speed != 1.0 else "1.0×")
+
     def _cb(self, outdata, frames, t, status):
         if not self._playing or self._data is None:
             outdata.fill(0)
             return
-        end = min(len(self._data), self._pos + frames)
-        chunk = self._data[self._pos:end]
-        outdata[:len(chunk), 0] = chunk
-        if len(chunk) < frames:
-            outdata[len(chunk):, 0] = 0
+        if self._speed == 1.0:
+            end = min(len(self._data), self._pos + frames)
+            chunk = self._data[self._pos:end]
+            outdata[:len(chunk), 0] = chunk
+            if len(chunk) < frames:
+                outdata[len(chunk):, 0] = 0
+                self._playing = False
+            self._pos = end
+            return
+        idx = self._pos + (np.arange(frames, dtype=np.float32) * self._speed).astype(np.int64)
+        valid = idx[idx < len(self._data)]
+        n = len(valid)
+        if n > 0:
+            outdata[:n, 0] = self._data[valid]
+            self._pos = int(valid[-1]) + 1
+        if n < frames:
+            outdata[n:, 0] = 0
             self._playing = False
-        self._pos = end
 
     def _seek(self, sec):
         if self._data is None:
@@ -3450,14 +3595,14 @@ class SummaryDialog(QDialog):
         self._busy = False
         self._answers: queue.Queue = queue.Queue()
         self.setStyleSheet("""
-            QDialog { background: #FFFFFF; }
-            QTabWidget::pane { border: 1px solid #E5E7EB; border-radius: 12px;
+            QDialog { background: #F5F7FA; }
+            QTabWidget::pane { border: 1px solid #E6EAF0; border-radius: 12px;
                                background: #FFFFFF; top: -1px; }
-            QTextBrowser { background: #FFFFFF; padding: 10px 14px; }
+            QTextBrowser { background: #FFFFFF; padding: 12px 16px; }
         """)
         self.setWindowTitle("本次总结")
-        self.setWindowFlag(Qt.Tool, True)   # 不占任务栏，避免出现 pythonw 图标
-        self.setMinimumSize(620, 620)
+        self.setMinimumSize(640, 640)
+        self.resize(680, 660)
         self.setWindowIcon(QIcon(os.path.join(ROOT, "app.png")))
 
         lay = QVBoxLayout(self)
@@ -3533,7 +3678,12 @@ class SummaryDialog(QDialog):
             row.addWidget(b)
         lay.addLayout(row)
 
-        b_copy.clicked.connect(lambda: QApplication.clipboard().setText(body))
+        def _copy_md():
+            QApplication.clipboard().setText(body)
+            b_copy.setText("已复制 ✓")
+            QTimer.singleShot(1500, lambda: b_copy.setText("复制"))
+
+        b_copy.clicked.connect(_copy_md)
         b_terms.clicked.connect(self._save_terms)
         b_open.clicked.connect(lambda: os.startfile(folder))
         b_close.clicked.connect(self.accept)
@@ -3830,6 +3980,67 @@ class SummaryDialog(QDialog):
         super().done(r)
 
 
+_SINGLE_MUTEX = None
+
+
+def _release_single_instance():
+    global _SINGLE_MUTEX
+    if _SINGLE_MUTEX is not None and sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.CloseHandle(_SINGLE_MUTEX)
+        except Exception:
+            pass
+        _SINGLE_MUTEX = None
+
+
+class WinHotkeyFilter(QAbstractNativeEventFilter):
+    """Windows 全局快捷键：Alt+R 录/停，Alt+P 暂停/继续，Alt+H 显隐字幕。"""
+
+    def __init__(self, bindings: list[tuple[int, int, object]]):
+        super().__init__()
+        self._cbs: dict[int, object] = {}
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+
+            u32 = ctypes.windll.user32
+            for hid, vk, cb in bindings:
+                if u32.RegisterHotKey(None, hid, 0x0001 | 0x4000, vk):
+                    self._cbs[hid] = cb
+        except Exception:
+            pass
+
+    def nativeEventFilter(self, eventType, message):
+        if self._cbs and sys.platform == "win32":
+            try:
+                from ctypes import wintypes
+
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0312:
+                    cb = self._cbs.get(int(msg.wParam))
+                    if cb is not None:
+                        QTimer.singleShot(0, cb)
+                        return True, 0
+            except Exception:
+                pass
+        return False, 0
+
+    def unregister(self):
+        if sys.platform == "win32" and self._cbs:
+            try:
+                import ctypes
+
+                u32 = ctypes.windll.user32
+                for hid in list(self._cbs):
+                    u32.UnregisterHotKey(None, hid)
+            except Exception:
+                pass
+            self._cbs.clear()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=None)
@@ -3863,7 +4074,8 @@ def main() -> int:
         try:
             import ctypes
 
-            _h = ctypes.windll.kernel32.CreateMutexW(None, False, "CaptiNote.SingleInstance")
+            global _SINGLE_MUTEX
+            _SINGLE_MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "CaptiNote.SingleInstance")
             if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
                 print("已有一个 CaptiNote 在运行，本实例退出", flush=True)
                 return 0
@@ -3978,8 +4190,6 @@ def main() -> int:
             print("shot failed", exc, flush=True)
 
     bridge.shot.connect(_shot)
-    hits = {"n": 0}
-
     def _show(o: str, t: str):
         if _is_filler_only(o) and _is_filler_only(t):
             return
@@ -3987,9 +4197,6 @@ def main() -> int:
         win.show_text(o, t)
         if session is not None:
             session.write_line(o, t)
-        hits["n"] += 1
-        if hits["n"] == 3:
-            QTimer.singleShot(250, _shot)
 
     bridge.asr_done.connect(tr.submit)
     bridge.mt_done.connect(_show)
@@ -4035,7 +4242,11 @@ def main() -> int:
         win._restyle()
         win._refresh_depths()
 
-        if new.get("translator") != old.get("translator") or new.get("api_key") != old.get("api_key"):
+        if (
+            new.get("translator") != old.get("translator")
+            or new.get("api_key") != old.get("api_key")
+            or _active_glossary(new) != _active_glossary(old)
+        ):
             t = new.get("translator")
             if t == "mymemory":
                 tr.reload(lambda: MyMemory())
@@ -4051,6 +4262,7 @@ def main() -> int:
         if any(new.get(k) != old.get(k) for k in ("model", "device", "asr_engine", "language")):
             if _ask(win, "需要重启", "识别设置或麦克风改了，要现在重启吗？", "现在重启", "稍后"):
                 win._save_geometry()
+                _release_single_instance()
                 os.execl(sys.executable, sys.executable, *sys.argv)
 
     win.btn_gear.clicked.connect(open_settings)
@@ -4094,7 +4306,6 @@ def main() -> int:
 
         # 草稿链路：本地流式识别 + 本地翻译（不花钱、不上网）
         try:
-            _cfg_s = _load_config()
             if state.get("draft") is None:
                 state["draft"] = DraftStreamer()
                 state["draft"].on_draft = state["draft_tr"].submit
@@ -4260,8 +4471,15 @@ def main() -> int:
     def _retranslate_all(text: str, key: str, folder: str) -> None:
         """下课后按全文语境把逐句译文重译一遍，写 transcript_zh.md。"""
         try:
-            lines = [l.strip() for l in text.splitlines() if l.strip()]
-            lines = [l for l in lines if not l.startswith("#")]
+            en_lines = []
+            for raw in text.splitlines():
+                m = re.match(r"^\[\d{1,2}:\d{2}\]\s*\*\*(.+?)\*\*\s*$", raw.strip())
+                if m:
+                    en_lines.append(m.group(1).strip())
+            if len(en_lines) >= 3:
+                lines = en_lines
+            else:
+                lines = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
             if len(lines) < 3:
                 return
             gl = _active_glossary(_load_config())
@@ -4271,7 +4489,8 @@ def main() -> int:
                 zh = llm_translate_batch(batch, key, gl)
                 out.extend(zip(batch, zh))
                 _log(f"重译进度 {len(out)}/{len(lines)}")
-            target = os.path.join(folder or os.path.join(ROOT, "recordings"), "transcript_zh.md")
+            dest_dir = folder if (folder and os.path.isdir(folder)) else (holder.get("dir") or os.path.join(ROOT, "recordings"))
+            target = os.path.join(dest_dir, "transcript_zh.md")
             with open(target, "w", encoding="utf-8") as f:
                 f.write("# 课后重译（按全文语境）\n\n")
                 for en, zh in out:
@@ -4493,8 +4712,8 @@ def main() -> int:
     tray = QSystemTrayIcon(app_icon, app)
     tray.setToolTip("课堂同传")
     menu = _style_menu(QMenu())
-    act_toggle = menu.addAction("显示 / 隐藏字幕")
-    act_pause = menu.addAction("开始 / 结束录音")
+    act_toggle = menu.addAction("显示 / 隐藏字幕  Alt+H")
+    act_pause = menu.addAction("开始 / 结束录音  Alt+R")
     menu.addSeparator()
     act_history = menu.addAction("历史记录")
     act_player = menu.addAction("录音回放")
@@ -4508,6 +4727,14 @@ def main() -> int:
     act_quit = menu.addAction("退出 CaptiNote")
     tray.setContextMenu(menu)
     tray.show()
+
+    hotkeys = WinHotkeyFilter([
+        (1, 0x52, _toggle_rec),
+        (2, 0x50, _toggle_pause),
+        (3, 0x48, lambda: win.setVisible(not win.isVisible())),
+    ])
+    app.installNativeEventFilter(hotkeys)
+    app.aboutToQuit.connect(hotkeys.unregister)
 
     act_toggle.triggered.connect(lambda: win.setVisible(not win.isVisible()))
     act_pause.triggered.connect(_toggle_rec)

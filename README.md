@@ -39,7 +39,7 @@ CaptiNote 做三件事：
 
 ### 方式一：下载便携版（推荐）
 
-1. 到 [Releases](https://github.com/yuluo-zero/captinote/releases/latest) 下载 `CaptiNote-v0.1.0-win64.zip`
+1. 到 [Releases](https://github.com/yuluo-zero/captinote/releases/latest) 下载最新的 `CaptiNote-v*-win64.zip`
 2. 解压到任意目录（比如 `D:\CaptiNote`）
 3. 双击 `CaptiNote.exe`
 
@@ -81,6 +81,7 @@ $env:HF_ENDPOINT = "https://hf-mirror.com"
 - 黑色大字是**定稿**：几秒后覆盖草稿，是准确的版本
 - 绿色圆点会呼吸，表示"正在听，字还在路上"
 - 课间想休息，点「暂停」——麦克风会释放，不占用设备
+- 全局快捷键：`Alt+R` 开始/结束录音、`Alt+P` 暂停/继续、`Alt+H` 显示/隐藏字幕
 
 ### 【下课】
 
@@ -156,7 +157,7 @@ Whisper 按 30 秒窗口训练，**片段太短它没有上下文，只能编**�
 
 ```
 草稿   sherpa-onnx 双语 zipformer（26 倍实时）  →  本地小模型翻译（80ms，不花钱）
-定稿   faster-whisper large-v3-turbo int8（约 1.3 倍实时） →  DeepSeek 翻译
+定稿   Parakeet TDT 0.6B v2 int8（英语默认，约 12–17 倍实时） / Whisper large-v3-turbo（多语言） →  DeepSeek 翻译
 ```
 
 草稿负责"知道老师在讲什么"，定稿负责"记录是对的"。
@@ -174,7 +175,7 @@ Whisper 按 30 秒窗口训练，**片段太短它没有上下文，只能编**�
 ## 项目结构
 
 ```
-overlay.py          主程序：识别、翻译、界面、纪要（约 2700 行，单文件）
+overlay.py          主程序：识别、翻译、界面、纪要（单文件桌面应用）
 requirements.txt    依赖
 config.example.json 配置示例
 assets/             截图与封面
