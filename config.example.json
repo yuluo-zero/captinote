@@ -9,7 +9,7 @@
   "theme": "light",
   "lock_size": false,
   "font_scale": 1.0,
-  "max_lines": 3,
+  "max_lines": 0,
   "opacity": 100,
   "courses": [
     {

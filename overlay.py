@@ -1317,7 +1317,7 @@ class Overlay(QWidget):
         self._clickthrough = False
         self.size_locked = False
         self.font_scale = 1.0
-        self.max_lines = 3
+        self.max_lines = 0
         self.opacity = 100
         self.draft_zh = True
         self.scale = 1.0
@@ -1694,10 +1694,8 @@ class Overlay(QWidget):
             self.meter.set_color(c["accent"])
         if getattr(self, "fade", None) is not None:
             self.fade.set_color(self._fade_qcolor())
-        for lbl, en, zh in getattr(self, "_entries", []):
-            lbl.setText(self._html(en, zh))
         if getattr(self, "_entries", None):
-            self._refresh_depths()
+            self._refresh_depths(force=True)
         if getattr(self, "_last_draft", ("", "")) != ("", "") and getattr(self, "draft_box", None) is not None and self.draft_box.isVisible():
             self.set_draft(*self._last_draft)
 
@@ -1942,15 +1940,22 @@ class Overlay(QWidget):
             f'line-height:145%;margin-top:3px;">{html.escape(zh)}</div>'
         )
 
-    def _refresh_depths(self):
-        keep = max(1, int(getattr(self, "max_lines", 3)))
-        tail = self._entries[-keep:]
+    def _refresh_depths(self, force: bool = False):
+        keep = int(getattr(self, "max_lines", 0))
+        tail = self._entries if keep <= 0 else self._entries[-keep:]
+        tail_set = {t[0] for t in tail}
         for lbl, _, _ in self._entries:
-            if lbl not in [t[0] for t in tail]:
+            if lbl not in tail_set and lbl.isVisible():
                 lbl.setVisible(False)
+        n = len(tail)
         for k, (lbl, en, zh) in enumerate(tail):
-            lbl.setVisible(True)
-            lbl.setText(self._html(en, zh, len(tail) - 1 - k))
+            if not lbl.isVisible():
+                lbl.setVisible(True)
+            depth = n - 1 - k
+            bucket = min(depth, 2)
+            if force or getattr(lbl, "_depth_bucket", None) != bucket:
+                lbl.setText(self._html(en, zh, depth))
+                lbl._depth_bucket = bucket
         QTimer.singleShot(90, self._place_fade)
 
     def set_draft(self, en: str = "", zh: str = ""):
@@ -2026,11 +2031,12 @@ class Overlay(QWidget):
         lbl.setWordWrap(True)
         lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         lbl.setText(self._html(orig, trans, 0))
+        lbl._depth_bucket = 0
         self.vbox.addWidget(lbl)
         self._entries.append((lbl, orig, trans))
         self._refresh_depths()
 
-        while len(self._entries) > 300:
+        while len(self._entries) > 500:
             old, _, _ = self._entries.pop(0)
             old.setParent(None)
             old.deleteLater()
@@ -2576,9 +2582,29 @@ class SettingsDialog(QDialog):
 
         self.cb_lines = QComboBox()
         self.cb_lines.setFixedHeight(32)
-        self.cb_lines.addItems(["1 行", "2 行", "3 行", "4 行", "5 行"])
-        self.cb_lines.setCurrentIndex(min(4, max(0, int(self._cfg.get("max_lines", 3)) - 1)))
-        f2.addRow("显示行数", self.cb_lines)
+        _line_opts = [
+            (1, "1 条"),
+            (2, "2 条"),
+            (3, "3 条"),
+            (4, "4 条"),
+            (5, "5 条"),
+            (10, "10 条"),
+            (20, "20 条"),
+            (50, "50 条"),
+            (0, "全部（最多 500 条，可滚轮回看）"),
+        ]
+        for _val, _lbl in _line_opts:
+            self.cb_lines.addItem(_lbl, _val)
+        _cur_lines = int(self._cfg.get("max_lines", 0))
+        _idx_lines = self.cb_lines.findData(_cur_lines)
+        if _idx_lines < 0:
+            if _cur_lines <= 0 or _cur_lines > 50:
+                _idx_lines = self.cb_lines.findData(0)
+            else:
+                _pos = [(i, v) for i, (v, _) in enumerate(_line_opts) if v > 0]
+                _idx_lines = min(_pos, key=lambda iv: abs(iv[1] - _cur_lines))[0]
+        self.cb_lines.setCurrentIndex(max(0, _idx_lines))
+        f2.addRow("显示条数", self.cb_lines)
 
         self.cb_opacity = QComboBox()
         self.cb_opacity.setFixedHeight(32)
@@ -2798,7 +2824,7 @@ class SettingsDialog(QDialog):
             (c["glossary"] for c in self._courses if c["name"] == name), cfg["glossary"])
         cfg["lock_size"] = self.cb_lock.isChecked()
         cfg["font_scale"] = [0.85, 1.0, 1.15, 1.35][self.cb_font.currentIndex()]
-        cfg["max_lines"] = self.cb_lines.currentIndex() + 1
+        cfg["max_lines"] = int(self.cb_lines.currentData())
         cfg["opacity"] = [70, 80, 90, 100][self.cb_opacity.currentIndex()]
         return cfg
 
@@ -4175,7 +4201,7 @@ def main() -> int:
         win.set_status("首次启动：正在下载识别模型约 1.6 GB，请耐心等待…", "#fbbf24")
     win.size_locked = bool(_cfg0.get("lock_size"))
     win.font_scale = float(_cfg0.get("font_scale", 1.0))
-    win.max_lines = int(_cfg0.get("max_lines", 3))
+    win.max_lines = int(_cfg0.get("max_lines", 0))
     win.opacity = int(_cfg0.get("opacity", 100))
     win.set_theme(_cfg0.get("theme", "dark"))
 
@@ -4314,7 +4340,7 @@ def main() -> int:
         win.set_theme(new.get("theme", "dark"))
         win.size_locked = bool(new.get("lock_size"))
         win.font_scale = float(new.get("font_scale", 1.0))
-        win.max_lines = int(new.get("max_lines", 3))
+        win.max_lines = int(new.get("max_lines", 0))
         win.opacity = int(new.get("opacity", 100))
         win._restyle()
         win._refresh_depths()
