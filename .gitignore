@@ -1,11 +1,16 @@
 # 本地数据，绝不提交
 config.json
 ui.json
+ui_state.json
 glossary.json
 recordings/
 models/
+logs/
+backups/
 venv/
 cache/
+*.log
+*.bak
 
 # Python
 __pycache__/

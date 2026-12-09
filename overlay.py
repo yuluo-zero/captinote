@@ -3038,7 +3038,7 @@ class SettingsDialog(QDialog):
 
         self.ed_gloss = QPlainTextEdit(self._courses[idx]["glossary"])
         self.ed_gloss.setPlaceholderText(
-            "课程：DI11006 风能\n"
+            "课程：示例课程（如新能源工程）\n"
             "week six / 第六周\n"
             "lab two / 实验二\n"
             "turbine 风机  blade 叶片  nacelle 机舱"
