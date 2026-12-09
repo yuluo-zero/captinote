@@ -108,7 +108,7 @@ SR = 16000
 BLOCK = 1600  # 100 ms
 
 EDGE = 9           # 边缘感应宽度
-MIN_W, MIN_H = 340, 190
+MIN_W, MIN_H = 340, 220
 
 # 提示词会被 Whisper 漏进输出（听不清时拿它填空），所以这里不塞术语表。
 # 术语只能靠翻译层，或识别后纠正。
@@ -1259,8 +1259,8 @@ class Overlay(QWidget):
         outer.addWidget(self.card)
 
         lay = QVBoxLayout(self.card)
-        lay.setContentsMargins(20, 11, 18, 16)
-        lay.setSpacing(9)
+        lay.setContentsMargins(16, 10, 14, 12)
+        lay.setSpacing(8)
 
         bar = QHBoxLayout()
         bar.setSpacing(2)
@@ -1283,7 +1283,7 @@ class Overlay(QWidget):
 
         self.btn_main = QPushButton("▶ 开始", self.btnbox)
         self.btn_main.setObjectName("main")
-        self.btn_main.setMinimumWidth(78)
+        self.btn_main.setMinimumWidth(68)
         self.btn_main.setFixedHeight(24)
         self.btn_pause2 = QPushButton("暂停", self.btnbox)
         self.btn_pause2.setObjectName("tool")
@@ -1326,21 +1326,13 @@ class Overlay(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.scroll.setMinimumHeight(32)
-        self.scroll.setStyleSheet(
-            "QScrollArea{background:transparent;border:none;}"
-            "QScrollBar:vertical{width:5px;background:transparent;}"
-            "QScrollBar::handle:vertical{background:rgba(255,255,255,45);"
-            "border-radius:2px;min-height:26px;}"
-            "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
-            "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}"
-        )
         self.scroll.viewport().setStyleSheet("background:transparent;")
 
         self.holder = QWidget()
         self.holder.setStyleSheet("background:transparent;")
         self.vbox = QVBoxLayout(self.holder)
-        self.vbox.setContentsMargins(0, 6, 0, 2)
-        self.vbox.setSpacing(14)
+        self.vbox.setContentsMargins(0, 4, 0, 4)
+        self.vbox.setSpacing(12)
         self.vbox.addStretch(1)
         self.scroll.setWidget(self.holder)
         lay.addWidget(self.scroll, 1)
@@ -1496,6 +1488,10 @@ class Overlay(QWidget):
         op = max(40, min(100, int(getattr(self, "opacity", 100))))
         alpha = int(255 * op / 100)
         c["card"] = re.sub(r",\s*\d+\)$", f",{alpha})", c["card"])
+        draft_bg = "#F8FAFC" if self.theme == "light" else "rgba(255,255,255,10)"
+        draft_bd = "#E5EAF2" if self.theme == "light" else "rgba(255,255,255,18)"
+        sb_col = "rgba(15,23,42,36)" if self.theme == "light" else "rgba(255,255,255,50)"
+        sb_hov = "rgba(15,23,42,72)" if self.theme == "light" else "rgba(255,255,255,95)"
         self.setStyleSheet(
             f"""
             #card {{
@@ -1506,7 +1502,14 @@ class Overlay(QWidget):
             QLabel {{ font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }}
             #status {{ color: {c['status']}; font-size: {11*s:.0f}px; }}
             #sep    {{ background-color: {c['sep']}; }}
-            #draft  {{ color: {c['draft']}; font-size: {17*s:.0f}px; }}
+            #draft  {{
+                color: {c['draft']};
+                font-size: {15*s:.0f}px;
+                background: {draft_bg};
+                border: 1px solid {draft_bd};
+                border-radius: 10px;
+                padding: 6px 10px;
+            }}
             #tool   {{
                 color: {c['tool']};
                 background: transparent;
@@ -1530,6 +1533,16 @@ class Overlay(QWidget):
             #main[running="true"]:hover {{ background: #DC2626; }}
             """
         )
+        if getattr(self, "scroll", None) is not None:
+            self.scroll.setStyleSheet(
+                "QScrollArea{background:transparent;border:none;}"
+                "QScrollBar:vertical{width:5px;background:transparent;margin:2px 0;}"
+                f"QScrollBar::handle:vertical{{background:{sb_col};"
+                "border-radius:2px;min-height:24px;}"
+                f"QScrollBar::handle:vertical:hover{{background:{sb_hov};}}"
+                "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+                "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}"
+            )
         if getattr(self, "_shadow", None) is not None:
             r, g, b = (int(x) for x in c["shadow"].split(","))
             self._shadow.setColor(QColor(r, g, b, int(c["shadow_a"])))
@@ -1758,16 +1771,19 @@ class Overlay(QWidget):
 
     def _html(self, en: str, zh: str, depth: int = 0) -> str:
         s = self.scale * self.font_scale
-        es = 12.0
-        zs = 16.0 if depth <= 0 else 15.0
-        fw = 600 if depth <= 0 else 400
+        if depth <= 0:
+            es, zs = 12.0, 16.0
+        elif depth == 1:
+            es, zs = 11.5, 15.0
+        else:
+            es, zs = 11.5, 14.5
         if self.theme == "light":
             if depth <= 0:
-                ec, zc = "#525B6B", "#111827"
+                ec, zc = "#525B6B", "#0F172A"
             elif depth == 1:
-                ec, zc = "#7E8898", "#374151"
+                ec, zc = "#8892A2", "#475569"
             else:
-                ec, zc = "#9CA3AF", "#6B7280"
+                ec, zc = "#9CA3AF", "#64748B"
         else:
             if depth <= 0:
                 ec, zc = "#94A3B8", "#F8FAFC"
@@ -1779,7 +1795,7 @@ class Overlay(QWidget):
             f'<div style="color:{ec};font-size:{es*s:.0f}px;'
             f'line-height:145%;">{html.escape(en)}</div>'
             f'<div style="color:{zc};font-size:{zs*s:.0f}px;'
-            f'font-weight:{fw};line-height:145%;margin-top:3px;">{html.escape(zh)}</div>'
+            f'line-height:145%;margin-top:3px;">{html.escape(zh)}</div>'
         )
 
     def _refresh_depths(self):
@@ -1809,27 +1825,31 @@ class Overlay(QWidget):
         c = self._palette()
         en_px = max(10, round(11.5 * s))
         zh_px = max(12, round(14.0 * s))
-        avail_w = max(160, self.card.width() - 40)
+        avail_w = max(150, self.card.width() - 56)
         en_per_line = max(16, int(avail_w / max(6.0, en_px * 0.56)))
         lim_en = max(24, en_per_line * (1 if zh else 2) - 2)
         if len(en) > lim_en:
-            en = "…" + en[-lim_en:]
+            en = "…" + en[-lim_en:].lstrip()
+        else:
+            en = ("· " + en) if en else ""
         zh_per_line = max(10, int(avail_w / max(10.0, zh_px * 1.05)))
         lim_zh = max(14, zh_per_line * 2 - 2)
         if len(zh) > lim_zh:
-            zh = "…" + zh[-lim_zh:]
+            zh = "…" + zh[-lim_zh:].lstrip()
+        elif zh:
+            zh = "· " + zh
         parts = []
         if en:
-            parts.append(f'<span style="font-size:{en_px}px;color:{c["draft"]}">⋯ {html.escape(en)}</span>')
+            parts.append(f'<span style="font-size:{en_px}px;color:{c["draft"]}">{html.escape(en)}</span>')
         if zh:
-            parts.append(f'<span style="font-size:{zh_px}px;color:{c["en"]}">⋯ {html.escape(zh)}</span>')
+            parts.append(f'<span style="font-size:{zh_px}px;color:{c["en"]}">{html.escape(zh)}</span>')
         self.draft.setText("<br>".join(parts))
         self.draft.setTextFormat(Qt.RichText)
         h = self.draft.heightForWidth(avail_w)
         if h <= 0:
             h = self.draft.sizeHint().height()
-        max_h = max(36, int(self.height() * 0.36))
-        self.draft.setFixedHeight(min(max_h, max(28, h + 4)))
+        max_h = min(90, max(38, int(self.height() * 0.28)))
+        self.draft.setFixedHeight(min(max_h, max(32, h + 16)))
         self.draft.setVisible(True)
         if getattr(self, "_follow_bottom", True):
             QTimer.singleShot(0, self._scroll_bottom)
@@ -2606,7 +2626,7 @@ class HistoryDialog(QDialog):
             vl.setSpacing(2)
             t = QLabel(name)
             t.setStyleSheet("font-size:14px;font-weight:600;color:#111827;border:none;")
-            sub_txt = when + (f"　·　{dur}" if dur else "") + ("　·　已生成纪要" if has_sum else "　·　没有纪要")
+            sub_txt = when + (f"　·　{dur}" if dur else "") + ("　·　● 已生成纪要" if has_sum else "　·　○ 没有纪要")
             sub = QLabel(sub_txt)
             sub.setStyleSheet("font-size:12px;border:none;color:" + ("#059669" if has_sum else "#9CA3AF") + ";")
             vl.addWidget(t)
@@ -2966,7 +2986,7 @@ class SummaryDialog(QDialog):
         row.addStretch(1)
         b_copy = QPushButton("复制")
         b_terms = QPushButton("术语存进词表")
-        b_export = QPushButton("导出 ▾")
+        b_export = QPushButton("导出")
         m_export = QMenu(b_export)
         m_export.addAction("导出 Word (.docx)", self._export_word)
         m_export.addAction("导出 PDF (.pdf)", self._export_pdf)
@@ -3115,9 +3135,12 @@ class SummaryDialog(QDialog):
             elif s.startswith("> "):
                 _close_list()
                 blocks.append(
-                    f'<div style="background:#F8FAFC;border-left:3px solid #2563EB;'
-                    f'padding:10px 14px;margin:4px 0 14px 0;color:#334155;'
-                    f'line-height:1.6;">{_inline(s[2:])}</div>'
+                    '<table cellspacing="0" cellpadding="0" width="100%" '
+                    'style="margin:4px 0 14px 0;"><tr>'
+                    '<td width="3" bgcolor="#2563EB"></td>'
+                    '<td bgcolor="#F8FAFC" style="padding:10px 14px;'
+                    f'color:#334155;line-height:1.6;">{_inline(s[2:])}</td>'
+                    '</tr></table>'
                 )
             elif s.startswith("- "):
                 if not in_list:
