@@ -108,7 +108,7 @@ SR = 16000
 BLOCK = 1600  # 100 ms
 
 EDGE = 9           # 边缘感应宽度
-MIN_W, MIN_H = 340, 130
+MIN_W, MIN_H = 340, 190
 
 # 提示词会被 Whisper 漏进输出（听不清时拿它填空），所以这里不塞术语表。
 # 术语只能靠翻译层，或识别后纠正。
@@ -167,6 +167,24 @@ class MyMemory(Translator):
             return f"[翻译失败] {exc.__class__.__name__}"
 
 
+def _clean_draft_zh(text: str) -> str:
+    """过滤 Marian 解码死循环或无法渲染的私有区/替换字符，避免草稿出现 □□□。"""
+    s = "".join(
+        ch for ch in (text or "")
+        if (
+            "\x20" <= ch <= "\x7e"
+            or "\u4e00" <= ch <= "\u9fff"
+            or "\u3000" <= ch <= "\u303f"
+            or "\uff00" <= ch <= "\uffef"
+            or ch in "—…·“”‘’《》【】（）"
+        )
+    )
+    s = " ".join(s.split()).strip()
+    if re.search(r"(.)\1{5,}", s):
+        return ""
+    return s
+
+
 class LocalMarian(Translator):
     """本地英中翻译：ONNX 版 Marian，不需要 torch，约 160MB。"""
 
@@ -222,8 +240,12 @@ class LocalMarian(Translator):
 
         got: list[int] = []
         nxt = int(np.argmax(logits[0, -1]))
-        for _ in range(160):
+        for _ in range(96):
             if nxt == self.eos:
+                break
+            if len(got) >= 2 and got[-1] == nxt and got[-2] == nxt:
+                break
+            if len(got) >= 6 and got[-2:] == got[-4:-2] == got[-6:-4]:
                 break
             got.append(nxt)
             feed = {
@@ -239,7 +261,7 @@ class LocalMarian(Translator):
             for k, v in zip(self._dwp_out, out[1:]):
                 past[k] = v
             nxt = int(np.argmax(logits[0, -1]))
-        return self.tok.decode(got, skip_special_tokens=True).strip()
+        return _clean_draft_zh(self.tok.decode(got, skip_special_tokens=True).strip())
 
     def translate(self, text: str, context: str = "") -> str:
         if not text.strip():
@@ -247,7 +269,7 @@ class LocalMarian(Translator):
         out = self._run(text)
         for bad, good in self.gloss.items():
             out = out.replace(bad, good)
-        return out
+        return _clean_draft_zh(out)
 
 
 class DeepSeek(Translator):
@@ -1223,6 +1245,8 @@ class Overlay(QWidget):
         self._speaking = False
         self._pulse_dim = False
         self._last_draft: tuple[str, str] = ("", "")
+        self._follow_bottom = True
+        self._prog_scroll = False
         self._pulse_timer = QTimer(self)
         self._pulse_timer.timeout.connect(self._on_pulse)
 
@@ -1301,6 +1325,7 @@ class Overlay(QWidget):
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll.setMinimumHeight(32)
         self.scroll.setStyleSheet(
             "QScrollArea{background:transparent;border:none;}"
             "QScrollBar:vertical{width:5px;background:transparent;}"
@@ -1323,8 +1348,14 @@ class Overlay(QWidget):
         self.draft = QLabel(self.card)
         self.draft.setObjectName("draft")
         self.draft.setWordWrap(True)
+        self.draft.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.draft.setVisible(False)
         lay.addWidget(self.draft)
+
+        sb = self.scroll.verticalScrollBar()
+        sb.rangeChanged.connect(self._on_scroll_range)
+        sb.sliderMoved.connect(self._on_user_scroll)
+        sb.sliderReleased.connect(self._on_user_scroll_end)
 
         self.fade = FadeOut(QColor(22, 24, 30), self.scroll.viewport())
 
@@ -1374,11 +1405,18 @@ class Overlay(QWidget):
             self.setCursor(self._cursor_for(self._edges_at(self.mapFromGlobal(gp))))
             return False
 
-        if et == QEvent.Wheel and (ev.modifiers() & Qt.ControlModifier):
-            self.scale = max(0.7, min(2.2, self.scale + (0.08 if ev.angleDelta().y() > 0 else -0.08)))
-            self._restyle()
-            self._save_geometry()
-            return True
+        if et == QEvent.Wheel:
+            if ev.modifiers() & Qt.ControlModifier:
+                self.scale = max(0.7, min(2.2, self.scale + (0.08 if ev.angleDelta().y() > 0 else -0.08)))
+                self._restyle()
+                self._save_geometry()
+                return True
+            if obj is self.scroll.viewport():
+                if ev.angleDelta().y() > 0:
+                    self._follow_bottom = False
+                elif ev.angleDelta().y() < 0:
+                    QTimer.singleShot(0, self._on_user_scroll_end)
+                return False
 
         if et == QEvent.MouseButtonRelease:
             self._mode = set()
@@ -1513,11 +1551,15 @@ class Overlay(QWidget):
     # -- 布局 ---------------------------------------------------------------
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        if getattr(self, "_last_draft", ("", "")) != ("", "") and getattr(self, "draft", None) is not None and self.draft.isVisible():
+            self.set_draft(*self._last_draft)
         self._place_fade()
         # 窗口窄了就把音量条收起来、状态文字换短版，避免控件挤在一起
         if getattr(self, "meter", None) is not None:
             self.meter.setVisible(self.width() >= 620)
         self._render_status()
+        if getattr(self, "_follow_bottom", True):
+            QTimer.singleShot(0, self._scroll_bottom)
 
     def _place_fade(self):
         if getattr(self, "fade", None) is None or getattr(self, "scroll", None) is None:
@@ -1535,7 +1577,9 @@ class Overlay(QWidget):
         try:
             with open(UI_STATE, "r", encoding="utf-8-sig") as f:
                 st = json.load(f)
-            self.setGeometry(st["x"], st["y"], st["w"], st["h"])
+            w = max(MIN_W, int(st["w"]))
+            h = max(MIN_H, int(st["h"]))
+            self.setGeometry(int(st["x"]), int(st["y"]), w, h)
             self.scale = float(st.get("scale", 1.0))
             self._restyle()
         except Exception:
@@ -1714,18 +1758,28 @@ class Overlay(QWidget):
 
     def _html(self, en: str, zh: str, depth: int = 0) -> str:
         s = self.scale * self.font_scale
-        c = self._palette()
-        if depth <= 0:
-            zs, es, zp, ep = 19.0, 12.5, 1.0, 1.0
-        elif depth == 1:
-            zs, es, zp, ep = 15.0, 10.0, 0.62, 0.55
+        es = 12.0
+        zs = 16.0 if depth <= 0 else 15.0
+        fw = 600 if depth <= 0 else 400
+        if self.theme == "light":
+            if depth <= 0:
+                ec, zc = "#525B6B", "#111827"
+            elif depth == 1:
+                ec, zc = "#7E8898", "#374151"
+            else:
+                ec, zc = "#9CA3AF", "#6B7280"
         else:
-            zs, es, zp, ep = 13.0, 9.5, 0.34, 0.30
+            if depth <= 0:
+                ec, zc = "#94A3B8", "#F8FAFC"
+            elif depth == 1:
+                ec, zc = "#74849B", "#CBD5E1"
+            else:
+                ec, zc = "#5B6B82", "#94A3B8"
         return (
-            f'<div style="color:{c["en"]};font-size:{es*s:.0f}px;'
-            f'line-height:150%;opacity:{ep}">{html.escape(en)}</div>'
-            f'<div style="color:{c["zh"]};font-size:{zs*s:.0f}px;'
-            f'line-height:145%;margin-top:3px;opacity:{zp}">{html.escape(zh)}</div>'
+            f'<div style="color:{ec};font-size:{es*s:.0f}px;'
+            f'line-height:145%;">{html.escape(en)}</div>'
+            f'<div style="color:{zc};font-size:{zs*s:.0f}px;'
+            f'font-weight:{fw};line-height:145%;margin-top:3px;">{html.escape(zh)}</div>'
         )
 
     def _refresh_depths(self):
@@ -1740,25 +1794,30 @@ class Overlay(QWidget):
         QTimer.singleShot(90, self._place_fade)
 
     def set_draft(self, en: str = "", zh: str = ""):
-        """正在说的那一句：一块固定高度区域，整块替换，说完升格成定稿。"""
+        """正在说的那一句：动态按窗宽折行测高并保护正文区，说完升格成定稿。"""
         en = (en or "").strip()
-        zh = (zh or "").strip() if getattr(self, "draft_zh", False) else ""
+        zh = _clean_draft_zh(zh) if getattr(self, "draft_zh", False) else ""
         self._last_draft = (en, zh)
         if not en and not zh:
             self.draft.setText("")
             self.draft.setVisible(False)
             self.draft.setFixedHeight(0)
+            if getattr(self, "_follow_bottom", True):
+                QTimer.singleShot(0, self._scroll_bottom)
             return
-        # 英文一行、中文两行，都只留末尾，避免互相挤掉
-        lim_en = 58 if zh else 110
-        if len(en) > lim_en:
-            en = "…" + en[-lim_en:]
-        if len(zh) > 44:
-            zh = "…" + zh[-44:]
         s = self.scale * self.font_scale
         c = self._palette()
-        en_px = max(10, round(12.0 * s))
-        zh_px = max(12, round(15.0 * s))
+        en_px = max(10, round(11.5 * s))
+        zh_px = max(12, round(14.0 * s))
+        avail_w = max(160, self.card.width() - 40)
+        en_per_line = max(16, int(avail_w / max(6.0, en_px * 0.56)))
+        lim_en = max(24, en_per_line * (1 if zh else 2) - 2)
+        if len(en) > lim_en:
+            en = "…" + en[-lim_en:]
+        zh_per_line = max(10, int(avail_w / max(10.0, zh_px * 1.05)))
+        lim_zh = max(14, zh_per_line * 2 - 2)
+        if len(zh) > lim_zh:
+            zh = "…" + zh[-lim_zh:]
         parts = []
         if en:
             parts.append(f'<span style="font-size:{en_px}px;color:{c["draft"]}">⋯ {html.escape(en)}</span>')
@@ -1766,13 +1825,17 @@ class Overlay(QWidget):
             parts.append(f'<span style="font-size:{zh_px}px;color:{c["en"]}">⋯ {html.escape(zh)}</span>')
         self.draft.setText("<br>".join(parts))
         self.draft.setTextFormat(Qt.RichText)
-        self.draft.setFixedHeight(max(34, min(140, int(round((54 if zh else 28) * s)) + 16)))
+        h = self.draft.heightForWidth(avail_w)
+        if h <= 0:
+            h = self.draft.sizeHint().height()
+        max_h = max(36, int(self.height() * 0.36))
+        self.draft.setFixedHeight(min(max_h, max(28, h + 4)))
         self.draft.setVisible(True)
+        if getattr(self, "_follow_bottom", True):
+            QTimer.singleShot(0, self._scroll_bottom)
 
     def show_text(self, orig: str, trans: str):
         self.set_draft()
-        sb = self.scroll.verticalScrollBar()
-        at_bottom = sb.value() >= sb.maximum() - 40
 
         if self._placeholder is not None:
             self._placeholder.setParent(None)
@@ -1793,14 +1856,35 @@ class Overlay(QWidget):
             old.setParent(None)
             old.deleteLater()
 
-        if at_bottom:
-            QTimer.singleShot(80, self._scroll_bottom)
+        if getattr(self, "_follow_bottom", True):
+            QTimer.singleShot(0, self._scroll_bottom)
+            QTimer.singleShot(60, self._scroll_bottom)
         else:
             QTimer.singleShot(90, self._place_fade)
 
+    def _on_user_scroll(self, val: int):
+        if getattr(self, "_prog_scroll", False):
+            return
+        sb = self.scroll.verticalScrollBar()
+        self._follow_bottom = (sb.maximum() - val) <= 36
+
+    def _on_user_scroll_end(self):
+        if getattr(self, "_prog_scroll", False):
+            return
+        sb = self.scroll.verticalScrollBar()
+        self._follow_bottom = (sb.maximum() - sb.value()) <= 36
+
+    def _on_scroll_range(self, _mn: int, _mx: int):
+        if getattr(self, "_follow_bottom", True):
+            self._scroll_bottom()
+
     def _scroll_bottom(self):
         sb = self.scroll.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        self._prog_scroll = True
+        try:
+            sb.setValue(sb.maximum())
+        finally:
+            self._prog_scroll = False
         self._place_fade()
 
 
@@ -3952,8 +4036,12 @@ def main() -> int:
         if ds is not None:
             try:
                 ds.feed(audio)
-            except Exception:
-                state["draft"] = None
+            except Exception as exc:
+                _log(f"草稿异常 {exc.__class__.__name__}: {exc}")
+                try:
+                    ds.reset()
+                except Exception:
+                    pass
         spk = bool(getattr(seg_holder["seg"], "speaking", False))
         if spk != state.get("speaking"):
             state["speaking"] = spk
