@@ -25,6 +25,7 @@ import shutil
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import wave
@@ -150,6 +151,30 @@ def _load_glossary() -> dict[str, str]:
         return {}
 
 
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_PROXY_OPENER = urllib.request.build_opener()
+
+
+def _deepseek_urlopen(req: urllib.request.Request, timeout: float = 20):
+    """DeepSeek 是国内服务：优先直连绕过不稳定的本地代理，网络异常再回退系统代理。"""
+    try:
+        return _DIRECT_OPENER.open(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except Exception:
+        return _PROXY_OPENER.open(req, timeout=timeout)
+
+
+def _proxy_then_direct_urlopen(req: urllib.request.Request, timeout: float = 8):
+    """海外服务优先走系统代理，本地代理挂掉时回退直连。"""
+    try:
+        return _PROXY_OPENER.open(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except Exception:
+        return _DIRECT_OPENER.open(req, timeout=timeout)
+
+
 class MyMemory(Translator):
     """免费、无 key，有每日额度，只适合测试。"""
 
@@ -162,7 +187,7 @@ class MyMemory(Translator):
         url = f"https://api.mymemory.translated.net/get?q={q}&langpair=en|zh-CN"
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with _proxy_then_direct_urlopen(req, timeout=8) as resp:
                 data = json.load(resp)
             out = (data.get("responseData") or {}).get("translatedText") or ""
             return out.strip()
@@ -360,7 +385,7 @@ class DeepSeek(Translator):
             data=body,
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with _deepseek_urlopen(req, timeout=20) as resp:
             data = json.load(resp)
         obj = json.loads(data["choices"][0]["message"]["content"])
         fixed = str(obj.get("fix") or text).strip()
@@ -400,7 +425,7 @@ class DeepSeek(Translator):
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with _deepseek_urlopen(req, timeout=15) as resp:
                 data = json.load(resp)
             return data["choices"][0]["message"]["content"].strip()
         except Exception as exc:
@@ -609,7 +634,7 @@ class SessionTopicTracker:
             data=body,
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {use_key}"},
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _deepseek_urlopen(req, timeout=15) as resp:
             data = json.load(resp)
         obj = json.loads(data["choices"][0]["message"]["content"])
         matched = str(obj.get("matched_course") or "").strip()
@@ -1101,7 +1126,7 @@ class TranslatorWorker:
                     self.on_text(text, f"[翻译不可用] {self.error or ''}")
                 continue
             ctx = " | ".join(f"{e} → {z}" for e, z in self.history[-6:])
-            fixed, out = text, ""
+            fixed, out, last_err = text, "", ""
             rich = getattr(self.tr, "translate_rich", None)
             attempts = 2 if (self.allow_fallback and rich is not None) else 1
             for attempt in range(attempts):
@@ -1112,26 +1137,50 @@ class TranslatorWorker:
                         out = self.tr.translate(text, ctx)
                     if out and not out.startswith("[翻译失败"):
                         break
-                except Exception:
+                except Exception as exc:
                     out = ""
                     fixed = text
+                    last_err = f"{exc.__class__.__name__}: {exc}"
                 if attempt + 1 < attempts:
                     time.sleep(0.4)
-            # 主引擎挂了或者返回失败串，自动换免费引擎兜底（草稿本地链不走外部兜底）
+            # 主引擎挂了或者返回失败串：先试免费在线兜底，再切 100% 离线 LocalMarian
             if self.allow_fallback and ((not out) or out.startswith("[翻译失败")):
+                _log(f"主翻译失败 {last_err or out or 'empty'}")
                 try:
                     if getattr(self, "_fb", None) is None:
                         self._fb = MyMemory()
                     alt = self._fb.translate(text, ctx)
-                    if alt:
+                    if alt and not alt.startswith("[翻译失败"):
                         out = alt
                         _log("翻译兜底 MyMemory 生效")
+                    else:
+                        _log(f"MyMemory 兜底失败 {alt or 'empty'}")
                 except Exception as exc:
                     _log(f"翻译兜底也失败 {exc.__class__.__name__}")
-            if out and self.on_text:
+                if ((not out) or out.startswith("[翻译失败")) and not isinstance(self.tr, LocalMarian):
+                    try:
+                        loc = getattr(self, "_local_fb", None)
+                        if loc is None:
+                            try:
+                                loc = LocalMarian()
+                            except Exception as exc:
+                                _log(f"离线兜底加载失败 {exc.__class__.__name__}")
+                                loc = False
+                            self._local_fb = loc
+                        if loc:
+                            alt_loc = loc.translate(text, ctx)
+                            if alt_loc:
+                                out = alt_loc
+                                _log("联网翻译均失败，已切本地 LocalMarian 兜底")
+                    except Exception as exc:
+                        _log(f"离线兜底失败 {exc.__class__.__name__}")
+            if out and not out.startswith("[翻译失败"):
                 self.history.append((fixed, out))
                 if len(self.history) > 12:
                     self.history.pop(0)
+                if self.on_text:
+                    self.on_text(fixed, out)
+            elif out and self.on_text:
                 self.on_text(fixed, out)
             elif (not out) and (not self.allow_fallback) and self.on_text:
                 self.on_text(fixed, "")
@@ -1318,7 +1367,7 @@ def llm_translate_batch(lines: list[str], key: str, glossary: str = "") -> list[
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {key}"},
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with _deepseek_urlopen(req, timeout=60) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     txt = data["choices"][0]["message"]["content"].strip()
     if txt.startswith("```"):
@@ -1380,7 +1429,7 @@ def llm_summary(text: str, key: str, target: str = "zh") -> dict:
         data=body,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with _deepseek_urlopen(req, timeout=60) as resp:
         data = json.load(resp)
     return json.loads(data["choices"][0]["message"]["content"])
 
@@ -1410,7 +1459,7 @@ def llm_qa(key: str, transcript: str, summary: str, question: str) -> str:
         data=body,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
-    with urllib.request.urlopen(req, timeout=35) as resp:
+    with _deepseek_urlopen(req, timeout=35) as resp:
         data = json.load(resp)
     return data["choices"][0]["message"]["content"].strip()
 
