@@ -3379,7 +3379,15 @@ def _clean_title(text: str) -> str:
     return ""
 
 
+def _safe_filename(name: str, max_len: int = 36) -> str:
+    """清洗 Windows 文件/文件夹非法字符。"""
+    s = re.sub(r'[\\/:*?"<>|\r\n]+', " ", (name or "").strip())
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:max_len].strip(" .-_、，,：:")
+
+
 def _rename_session(folder: str, title: str) -> str | None:
+    title = _safe_filename(title)
     if not title:
         return None
     base = os.path.dirname(folder)
@@ -3393,8 +3401,38 @@ def _rename_session(folder: str, title: str) -> str | None:
     try:
         os.rename(folder, dest)
         return dest
-    except Exception:
+    except Exception as exc:
+        _log(f"文件夹改名失败 {os.path.basename(folder)} → {title}: {exc.__class__.__name__}: {exc}")
         return None
+
+
+def _rename_session_retry(
+    folder: str,
+    title: str,
+    attempts: int = 8,
+    delay: float = 1.5,
+    on_moved=None,
+) -> str | None:
+    moved = _rename_session(folder, title)
+    if moved or not os.path.isdir(folder):
+        return moved
+
+    def _retry():
+        for _ in range(attempts):
+            time.sleep(delay)
+            if not os.path.isdir(folder):
+                return
+            m = _rename_session(folder, title)
+            if m:
+                if on_moved:
+                    try:
+                        on_moved(m)
+                    except Exception:
+                        pass
+                return
+
+    threading.Thread(target=_retry, daemon=True).start()
+    return None
 
 
 class InlinePlayer(QWidget):
@@ -3812,11 +3850,17 @@ class HistoryDialog(QDialog):
         self.btn_regen.setText("生成中…")
 
         def work():
+            nonlocal d
             try:
                 obj = llm_summary(tx, key, _load_config().get("target_lang", "zh"))
                 md = summary_md(obj)
                 with open(os.path.join(d, "summary.md"), "w", encoding="utf-8") as f:
                     f.write(md)
+                title = (obj.get("title") or "").strip() or _clean_title(md)
+                if re.match(r"^\d{4}_\d{4}(_\d+)?$", os.path.basename(d)) and title:
+                    moved = _rename_session(d, title)
+                    if moved:
+                        d = moved
                 _log(f"重新生成纪要完成 {os.path.basename(d)}")
                 BRIDGE.summary_done.emit("REGEN|" + d)
             except Exception as exc:
@@ -4073,6 +4117,7 @@ class SummaryDialog(QDialog):
         lay.addWidget(head)
 
         tabs = QTabWidget()
+        self._tabs = tabs
         self.vue = QTextBrowser()
         self.vue.setStyleSheet("font-size:14px;")
         self.vue.setHtml(self._summary_html(body))
@@ -4127,8 +4172,16 @@ class SummaryDialog(QDialog):
         b_terms = QPushButton("术语存进词表")
         b_export = QPushButton("导出")
         m_export = _style_menu(QMenu(b_export))
-        m_export.addAction("导出 Word (.docx)", self._export_word)
-        m_export.addAction("导出 PDF (.pdf)", self._export_pdf)
+        self._export_menu = m_export
+        m_export.addAction("导出纪要 · Markdown (.md)", lambda: self._export_md("summary"))
+        m_export.addAction("导出纪要 · Word (.docx)", lambda: self._export_word("summary"))
+        m_export.addAction("导出纪要 · PDF (.pdf)", lambda: self._export_pdf("summary"))
+        m_export.addSeparator()
+        m_export.addAction("导出原文 · Markdown (.md)", lambda: self._export_md("transcript"))
+        m_export.addAction("导出原文 · Word (.docx)", lambda: self._export_word("transcript"))
+        m_export.addAction("导出原文 · PDF (.pdf)", lambda: self._export_pdf("transcript"))
+        m_export.addSeparator()
+        m_export.addAction("导出完整合集（纪要 + 原文）.md", lambda: self._export_md("both"))
         b_export.setMenu(m_export)
         b_open = QPushButton("打开文件夹")
         b_close = QPushButton("关闭")
@@ -4137,13 +4190,15 @@ class SummaryDialog(QDialog):
         lay.addLayout(row)
 
         def _copy_md():
-            QApplication.clipboard().setText(body)
-            b_copy.setText("已复制 ✓")
+            is_tx = getattr(self, "_tabs", None) is not None and self._tabs.currentIndex() == 1
+            txt = (self._transcript or "") if is_tx else (self._summary or "")
+            QApplication.clipboard().setText(txt)
+            b_copy.setText("已复制原文 ✓" if is_tx else "已复制纪要 ✓")
             QTimer.singleShot(1500, lambda: b_copy.setText("复制"))
 
         b_copy.clicked.connect(_copy_md)
         b_terms.clicked.connect(self._save_terms)
-        b_open.clicked.connect(lambda: os.startfile(folder))
+        b_open.clicked.connect(lambda: os.startfile(self._folder))
         b_close.clicked.connect(self.accept)
 
     # ---------- 术语入库 ----------
@@ -4192,17 +4247,54 @@ class SummaryDialog(QDialog):
         self.chat.append(f"<b>已加入词表</b>：{len(added)} 条，下次识别就按这个纠正<br>")
 
     # ---------- 导出 ----------
-    def _export_word(self):
+    def _export_content(self, kind: str) -> tuple[str, str, str] | None:
+        base = _safe_filename(self._title or "纪要") or "纪要"
+        if kind == "transcript":
+            tx = (self._transcript or "").strip()
+            if not tx:
+                self.chat.setVisible(True)
+                self.chat.append("<b>没有可导出的原文</b><br>")
+                return None
+            return f"{base}（原文）", f"{base}_原文", tx
+        if kind == "both":
+            parts = [f"# {base}\n\n{(self._summary or '').strip()}"]
+            tx = (self._transcript or "").strip()
+            if tx:
+                parts.append(f"\n\n---\n\n# 完整原文\n\n{tx}")
+            return base, f"{base}_完整记录", "\n".join(parts).strip() + "\n"
+        return base, base, (self._summary or "").strip()
+
+    def _export_md(self, kind: str = "summary"):
+        got = self._export_content(kind)
+        if not got:
+            return
+        heading, default_stem, text = got
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出 Markdown", os.path.join(self._folder, f"{default_stem}.md"),
+            "Markdown 文档 (*.md)")
+        if not path:
+            return
+        content = text if kind == "both" else f"# {heading}\n\n{text}\n"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        self.chat.setVisible(True)
+        self.chat.append(f"<b>已导出</b>：{html.escape(path)}<br>")
+
+    def _export_word(self, kind: str = "summary"):
         from docx import Document
 
+        got = self._export_content(kind)
+        if not got:
+            return
+        heading, default_stem, text = got
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 Word", os.path.join(self._folder, (self._title or "纪要") + ".docx"),
+            self, "导出 Word", os.path.join(self._folder, f"{default_stem}.docx"),
             "Word 文档 (*.docx)")
         if not path:
             return
         doc = Document()
-        doc.add_heading(self._title or "纪要", level=0)
-        for line in (self._summary or "").splitlines():
+        doc.add_heading(heading, level=0)
+        for line in text.splitlines():
             s = line.strip()
             if not s:
                 continue
@@ -4210,6 +4302,8 @@ class SummaryDialog(QDialog):
                 doc.add_heading(_strip_md(s[4:]), level=2)
             elif s.startswith("## "):
                 doc.add_heading(_strip_md(s[3:]), level=1)
+            elif s.startswith("# "):
+                doc.add_heading(_strip_md(s[2:]), level=1)
             elif s.startswith("> "):
                 doc.add_paragraph(_strip_md(s[2:]), style="Intense Quote")
             elif s.startswith("- "):
@@ -4220,11 +4314,15 @@ class SummaryDialog(QDialog):
         self.chat.setVisible(True)
         self.chat.append(f"<b>已导出</b>：{html.escape(path)}<br>")
 
-    def _export_pdf(self):
+    def _export_pdf(self, kind: str = "summary"):
         from PySide6.QtGui import QPageSize, QPdfWriter, QTextDocument
 
+        got = self._export_content(kind)
+        if not got:
+            return
+        heading, default_stem, text = got
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 PDF", os.path.join(self._folder, (self._title or "纪要") + ".pdf"),
+            self, "导出 PDF", os.path.join(self._folder, f"{default_stem}.pdf"),
             "PDF (*.pdf)")
         if not path:
             return
@@ -4232,7 +4330,7 @@ class SummaryDialog(QDialog):
         writer.setPageSize(QPageSize(QPageSize.A4))
         writer.setResolution(150)
         doc = QTextDocument()
-        doc.setMarkdown(f"# {self._title or '纪要'}\n\n" + (self._summary or ""))
+        doc.setMarkdown(f"# {heading}\n\n{text}")
         doc.print_(writer)
         self.chat.setVisible(True)
         self.chat.append(f"<b>已导出</b>：{html.escape(path)}<br>")
@@ -5019,6 +5117,15 @@ def main() -> int:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def _start_pending_compress(folder: str = "") -> None:
+        cs = holder.pop("compress_session", None)
+        if cs is None:
+            return
+        if folder and os.path.isdir(folder):
+            cs.dir = folder
+            cs.wav = os.path.join(folder, "audio.wav")
+        threading.Thread(target=cs.compress, daemon=True).start()
+
     def _stop_rec(discard: bool) -> None:
         nonlocal session
         if not state["recording"]:
@@ -5041,9 +5148,17 @@ def main() -> int:
             session = None
             win.set_status("已丢弃这次录音", "#94a3b8")
             return
+        will_summarize = (
+            session is not None
+            and len(session.read_text()) > 80
+            and bool(_load_config().get("api_key", "").strip())
+        )
         if session is not None:
-            # 转码可能要几十秒，放后台，别卡住界面
-            threading.Thread(target=session.compress, daemon=True).start()
+            if will_summarize:
+                # 先让总结完成并重命名文件夹，再在后台转码，避免 Windows 文件锁导致改名失败
+                holder["compress_session"] = session
+            else:
+                threading.Thread(target=session.compress, daemon=True).start()
         if session is not None and len(session.read_text()) > 80:
             _finish(session)
         else:
@@ -5078,6 +5193,7 @@ def main() -> int:
             return
         tag, body = msg.split("|", 1)
         if tag != "OK":
+            _start_pending_compress(holder.get("dir") or "")
             win.set_status(f"总结失败：{body}", "#f87171")
             return
         try:
@@ -5097,6 +5213,9 @@ def main() -> int:
         if moved:
             folder = moved
             holder["dir"] = moved
+        _start_pending_compress(folder)
+        if not moved and folder != ROOT and title and re.match(r"^\d{4}_\d{4}(_\d+)?$", os.path.basename(folder)):
+            _rename_session_retry(folder, title, on_moved=lambda m: holder.update(dir=m))
         win.set_status("总结好了", "#4ade80")
         if state.get("auto_test"):
             print("SUMMARY_OK|" + folder, flush=True)
