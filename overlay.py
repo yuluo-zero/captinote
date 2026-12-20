@@ -132,6 +132,16 @@ class Translator:
         return ""
 
 
+class PassthroughTranslator(Translator):
+    """中文课纯离线模式：直接透传 SenseVoice 带标点文本，不走英译中。"""
+
+    name = "passthrough"
+    source_lang = "zh"
+
+    def translate(self, text: str, context: str = "") -> str:
+        return (text or "").strip()
+
+
 def _load_config() -> dict:
     """读 D:\\asr-lab\\config.json，改完重启生效。"""
     try:
@@ -330,11 +340,12 @@ class DeepSeek(Translator):
     name = "deepseek"
 
     def __init__(self, key: str, model: str = "deepseek-chat", glossary: str = "",
-                 target: str = "zh"):
+                 target: str = "zh", source_lang: str = "en"):
         self.key = key
         self.model = model
         self.glossary = (glossary or "").strip()
         self.target = target
+        self.source_lang = source_lang or "en"
 
     def _lang_word(self) -> str:
         return {"en": "英文", "zh": "中文"}.get(self.target, "中文")
@@ -348,28 +359,39 @@ class DeepSeek(Translator):
         )
 
     def translate_rich(self, text: str, context: str = "") -> tuple[str, str]:
-        """一次调用同时返回「纠正后的英文」和「中文翻译」。"""
+        """一次调用返回校对后的文本与译文；中文课模式下做中文同音词/专业词纠错。"""
+        if self.source_lang == "zh":
+            sys_prompt = (
+                "你是中文课堂字幕校对助手。老师讲的是中文（可能是高数、理工或专业课），"
+                "语音识别可能把数学/专业术语或人名听成同音错字。\n"
+                '只输出 JSON：{"fix": "校对后的中文"}\n'
+                "规则：\n"
+                "1. 只纠明显听错的同音词、数学/专业术语（如「落必达→洛必达」「太乐→泰勒」「极线→极限」「倒数→导数」视语境而定），"
+                "不要改写句式、不要删减、不要翻译成英文。\n"
+                "2. 补全标点符号，让句子清晰易读。\n"
+                "3. 拿不准就原样保留，宁可不改。"
+                + self._gloss_block()
+            )
+        else:
+            sys_prompt = (
+                f"你是课堂同传。把老师说的英文翻成简洁、口语化的{self._lang_word()}。\n"
+                '只输出 JSON：{"fix": "纠正后的英文", "zh": "译文"}\n'
+                "规则：\n"
+                "1. 只改明显听错的词（同音词、术语、数字、周次），不要改写句式、不要补内容\n"
+                "2. 拿不准就原样保留，宁可不改\n"
+                "2a. 参考上文语境理解本句；若上文明显译错，本句按语境译对，别跟着错\n"
+                "2b. fix 字段要补全标点和大小写：该断句的地方加逗号句号问号，"
+                "首字母大写；原文没有标点时也要补上\n"
+                f"3. {self._lang_word()}简洁口语化，术语首次出现写「译名（English）」\n"
+                "4. 这是课堂口语：AI 指人工智能，class 指课不指班级\n"
+                "5. 省略句、代词结合前文补全"
+                + self._gloss_block()
+            )
         body = json.dumps(
             {
                 "model": self.model,
                 "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            f"你是课堂同传。把老师说的英文翻成简洁、口语化的{self._lang_word()}。\n"
-                            '只输出 JSON：{"fix": "纠正后的英文", "zh": "译文"}\n'
-                            "规则：\n"
-                            "1. 只改明显听错的词（同音词、术语、数字、周次），不要改写句式、不要补内容\n"
-                            "2. 拿不准就原样保留，宁可不改\n"
-                            "2a. 参考上文语境理解本句；若上文明显译错，本句按语境译对，别跟着错\n"
-                            "2b. fix 字段要补全标点和大小写：该断句的地方加逗号句号问号，"
-                            "首字母大写；原文没有标点时也要补上\n"
-                            f"3. {self._lang_word()}简洁口语化，术语首次出现写「译名（English）」\n"
-                            "4. 这是课堂口语：AI 指人工智能，class 指课不指班级\n"
-                            "5. 省略句、代词结合前文补全"
-                            + self._gloss_block()
-                        ),
-                    },
+                    {"role": "system", "content": sys_prompt},
                     {
                         "role": "user",
                         "content": (f"前文：{context}\n\n本句：{text}" if context else text),
@@ -389,27 +411,34 @@ class DeepSeek(Translator):
             data = json.load(resp)
         obj = json.loads(data["choices"][0]["message"]["content"])
         fixed = str(obj.get("fix") or text).strip()
+        if self.source_lang == "zh":
+            return fixed, fixed
         zh = str(obj.get("zh") or "").strip()
         if not zh:
             raise ValueError("empty zh")
         return fixed, zh
 
     def translate(self, text: str, context: str = "") -> str:
+        if self.source_lang == "zh":
+            sys_prompt = (
+                "你是中文课堂字幕校对助手。只纠正明显听错的同音词、数学/专业术语和标点，"
+                "不要改写句式、不要翻译、不要总结。拿不准就原样保留。"
+                + self._gloss_block()
+            )
+        else:
+            sys_prompt = (
+                f"你是课堂同传。把老师说的英文翻成简洁、口语化的{self._lang_word()}。"
+                f"术语首次出现写「译名（English）」；拿不准的词保留英文；"
+                "不要总结、不要省略、不要补充。"
+                "这是课堂口语：AI 指人工智能，class 指课不是班级。"
+                "遇到省略句、代词、半句话，结合前文补全，不要逐词硬译。"
+                + self._gloss_block()
+            )
         body = json.dumps(
             {
                 "model": self.model,
                 "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            f"你是课堂同传。把老师说的英文翻成简洁、口语化的{self._lang_word()}。"
-                            f"术语首次出现写「译名（English）」；拿不准的词保留英文；"
-                            "不要总结、不要省略、不要补充。"
-                            "这是课堂口语：AI 指人工智能，class 指课不是班级。"
-                            "遇到省略句、代词、半句话，结合前文补全，不要逐词硬译。"
-                            + self._gloss_block()
-                        ),
-                    },
+                    {"role": "system", "content": sys_prompt},
                     {
                         "role": "user",
                         "content": (f"前文：{context}\n\n本句：{text}" if context else text),
@@ -894,9 +923,10 @@ def _sentence_case(s: str) -> str:
 class DraftStreamer:
     """流式草稿：边说边出，攒够一定长度或停顿够久才输出，避免碎成一片。"""
 
-    def __init__(self, model_dir: str | None = None):
+    def __init__(self, model_dir: str | None = None, source_lang: str = "en"):
         import sherpa_onnx
 
+        self.source_lang = source_lang or "en"
         d = model_dir or os.path.join(ROOT, "models", "stream-zip-bi")
         self.rec = sherpa_onnx.OnlineRecognizer.from_transducer(
             tokens=os.path.join(d, "tokens.txt"),
@@ -936,7 +966,7 @@ class DraftStreamer:
 
         # 句末：交给定稿，然后清空重新攒下一句
         if self.rec.is_endpoint(self.stream) and cur:
-            text = _sentence_case(cur)
+            text = " ".join(cur.split()) if self.source_lang == "zh" else _sentence_case(cur)
             if text and not _is_filler_only(text) and self.on_draft:
                 self.on_draft(text)
             self.reset()
@@ -946,7 +976,7 @@ class DraftStreamer:
         if cur and cur != self._last_text and (now - self._last_tx) > 0.25:
             self._last_text = cur
             self._last_tx = now
-            text = _sentence_case(cur)
+            text = " ".join(cur.split()) if self.source_lang == "zh" else _sentence_case(cur)
             if text and not _is_filler_only(text) and self.on_draft:
                 self.on_draft(text)
 
@@ -960,6 +990,7 @@ class Recognizer:
         self.language = None if language is None else (language or "en")
         self.engine = engine
         self.para = None
+        self.sv = None
         self.model: WhisperModel | None = None
         self.jobs: queue.Queue = queue.Queue()
         self.on_text = None
@@ -968,12 +999,34 @@ class Recognizer:
 
     @property
     def ready(self) -> bool:
-        return self.model is not None or self.para is not None
+        return self.model is not None or self.para is not None or self.sv is not None
 
     def _load(self):
-        if self.engine == "parakeet" and self.language not in ("en", None):
+        if self.engine == "parakeet" and self.language == "zh":
+            _log("中文课模式，自动使用 SenseVoice")
+            self.engine = "sensevoice"
+        elif self.engine == "parakeet" and self.language not in ("en", None):
             _log("非英语课程，自动使用 Whisper")
             self.engine = "whisper"
+        if self.engine == "sensevoice":
+            try:
+                import sherpa_onnx
+
+                d = os.path.join(MODEL_DIR, "sense-voice")
+                self.sv = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+                    model=os.path.join(d, "model.int8.onnx"),
+                    tokens=os.path.join(d, "tokens.txt"),
+                    num_threads=self.threads,
+                    sample_rate=SR,
+                    use_itn=True,
+                    language=("zh" if self.language == "zh" else "auto"),
+                    provider="cpu",
+                )
+                _log("识别引擎 SenseVoice 已加载")
+                return
+            except Exception as exc:
+                _log(f"SenseVoice 加载失败 {exc.__class__.__name__}: {exc}，退回 Whisper")
+                self.engine = "whisper"
         if self.engine == "parakeet":
             try:
                 import sherpa_onnx
@@ -1021,10 +1074,23 @@ class Recognizer:
     def _work(self):
         while True:
             audio, ctx, skip = self.jobs.get()
-            while self.model is None and self.para is None:
+            while self.model is None and self.para is None and self.sv is None:
                 time.sleep(0.2)
             ctx_n = 0 if ctx is None else len(ctx)
             feed = audio if not ctx_n else np.concatenate([ctx, audio])
+            if self.engine == "sensevoice" and self.sv is not None:
+                try:
+                    st = self.sv.create_stream()
+                    st.accept_waveform(SR, audio)
+                    self.sv.decode_stream(st)
+                    text = st.result.text.strip()
+                    if len(re.sub(r"[\s，。！？、,.!?]", "", text)) >= 2 and self.on_text:
+                        self.on_text(text)
+                        _log(f"ASR(sv) ok {len(audio)/SR:.1f}s → {len(text)} 字")
+                    continue
+                except Exception as exc:
+                    _log(f"SenseVoice 识别失败 {exc.__class__.__name__}")
+                    continue
             if self.engine == "parakeet" and self.para is not None:
                 try:
                     st = self.para.create_stream()
@@ -1143,37 +1209,41 @@ class TranslatorWorker:
                     last_err = f"{exc.__class__.__name__}: {exc}"
                 if attempt + 1 < attempts:
                     time.sleep(0.4)
-            # 主引擎挂了或者返回失败串：先试免费在线兜底，再切 100% 离线 LocalMarian
+            # 主引擎挂了或者返回失败串：中文课直接保留原中文；英文课再试 MyMemory / LocalMarian
             if self.allow_fallback and ((not out) or out.startswith("[翻译失败")):
-                _log(f"主翻译失败 {last_err or out or 'empty'}")
-                try:
-                    if getattr(self, "_fb", None) is None:
-                        self._fb = MyMemory()
-                    alt = self._fb.translate(text, ctx)
-                    if alt and not alt.startswith("[翻译失败"):
-                        out = alt
-                        _log("翻译兜底 MyMemory 生效")
-                    else:
-                        _log(f"MyMemory 兜底失败 {alt or 'empty'}")
-                except Exception as exc:
-                    _log(f"翻译兜底也失败 {exc.__class__.__name__}")
-                if ((not out) or out.startswith("[翻译失败")) and not isinstance(self.tr, LocalMarian):
+                if getattr(self.tr, "source_lang", "en") == "zh":
+                    _log(f"中文校对跳过，保留原句：{last_err or out or 'empty'}")
+                    out = text
+                else:
+                    _log(f"主翻译失败 {last_err or out or 'empty'}")
                     try:
-                        loc = getattr(self, "_local_fb", None)
-                        if loc is None:
-                            try:
-                                loc = LocalMarian()
-                            except Exception as exc:
-                                _log(f"离线兜底加载失败 {exc.__class__.__name__}")
-                                loc = False
-                            self._local_fb = loc
-                        if loc:
-                            alt_loc = loc.translate(text, ctx)
-                            if alt_loc:
-                                out = alt_loc
-                                _log("联网翻译均失败，已切本地 LocalMarian 兜底")
+                        if getattr(self, "_fb", None) is None:
+                            self._fb = MyMemory()
+                        alt = self._fb.translate(text, ctx)
+                        if alt and not alt.startswith("[翻译失败"):
+                            out = alt
+                            _log("翻译兜底 MyMemory 生效")
+                        else:
+                            _log(f"MyMemory 兜底失败 {alt or 'empty'}")
                     except Exception as exc:
-                        _log(f"离线兜底失败 {exc.__class__.__name__}")
+                        _log(f"翻译兜底也失败 {exc.__class__.__name__}")
+                    if ((not out) or out.startswith("[翻译失败")) and not isinstance(self.tr, LocalMarian):
+                        try:
+                            loc = getattr(self, "_local_fb", None)
+                            if loc is None:
+                                try:
+                                    loc = LocalMarian()
+                                except Exception as exc:
+                                    _log(f"离线兜底加载失败 {exc.__class__.__name__}")
+                                    loc = False
+                                self._local_fb = loc
+                            if loc:
+                                alt_loc = loc.translate(text, ctx)
+                                if alt_loc:
+                                    out = alt_loc
+                                    _log("联网翻译均失败，已切本地 LocalMarian 兜底")
+                        except Exception as exc:
+                            _log(f"离线兜底失败 {exc.__class__.__name__}")
             if out and not out.startswith("[翻译失败"):
                 self.history.append((fixed, out))
                 if len(self.history) > 12:
@@ -1287,7 +1357,11 @@ class Session:
             el = int(_t.time() - self._t0)
             stamp = f"{el // 60:02d}:{el % 60:02d}"
             with open(self.md, "a", encoding="utf-8") as f:
-                f.write(f"[{stamp}] **{orig}**\n\n{trans}\n\n")
+                o_s, t_s = (orig or "").strip(), (trans or "").strip()
+                if not o_s or o_s == t_s:
+                    f.write(f"[{stamp}] **{t_s or o_s}**\n\n")
+                else:
+                    f.write(f"[{stamp}] **{orig}**\n\n{trans}\n\n")
         except Exception:
             pass
 
@@ -2280,6 +2354,12 @@ class Overlay(QWidget):
                 ec, zc = "#74849B", "#CBD5E1"
             else:
                 ec, zc = "#5B6B82", "#94A3B8"
+        en_s, zh_s = (en or "").strip(), (zh or "").strip()
+        if not en_s or en_s == zh_s:
+            return (
+                f'<div style="color:{zc};font-size:{zs*s:.0f}px;'
+                f'line-height:150%;">{html.escape(zh_s or en_s)}</div>'
+            )
         return (
             f'<div style="color:{ec};font-size:{es*s:.0f}px;'
             f'line-height:145%;">{html.escape(en)}</div>'
@@ -2308,7 +2388,7 @@ class Overlay(QWidget):
     def set_draft(self, en: str = "", zh: str = ""):
         """正在说的那一句：动态按窗宽折行测高并在独立滚动框内显示，说完升格成定稿。"""
         en = (en or "").strip().lstrip("…·⋯. ")
-        zh = (_clean_draft_zh(zh) if getattr(self, "draft_zh", False) else "").lstrip("…·⋯. ")
+        zh = (_clean_draft_zh(zh) if (getattr(self, "draft_zh", False) or not en) else "").lstrip("…·⋯. ")
         self._last_draft = (en, zh)
         if not en and not zh:
             self.draft.setText("")
@@ -2813,6 +2893,7 @@ class SettingsDialog(QDialog):
         self.cb_engine = QComboBox()
         self.cb_engine.setFixedHeight(32)
         self.cb_engine.addItem("Parakeet（英语推荐，快 13 倍、自带标点）", "parakeet")
+        self.cb_engine.addItem("SenseVoice（中文课推荐，20 倍速、自带标点）", "sensevoice")
         self.cb_engine.addItem("Whisper（支持多语言，延迟较高）", "whisper")
         _eng = self._cfg.get("asr_engine", "parakeet")
         for _i in range(self.cb_engine.count()):
@@ -2824,6 +2905,7 @@ class SettingsDialog(QDialog):
         self.cb_lang.setFixedHeight(32)
         for _label, _val in [
             ("英语（推荐，最快最准）", "en"),
+            ("中文（中文课模式 · SenseVoice 极速）", "zh"),
             ("自动检测", None),
             ("日语", "ja"),
             ("韩语", "ko"),
@@ -2875,16 +2957,38 @@ class SettingsDialog(QDialog):
         c_asr_l.addLayout(f_asr)
         v0.addWidget(c_asr)
 
-        tip1 = QLabel("换引擎、模型、语言或麦克风后需重启生效；翻译方式与 Key 保存即生效。")
+        tip1 = QLabel("中文课推荐选「中文 + SenseVoice」（纯离线可用，填 DeepSeek Key 可额外纠数学/专业同音词）；换引擎/语言/麦克风后重启生效。")
         tip1.setObjectName("hint")
         tip1.setWordWrap(True)
         v0.addWidget(tip1)
         v0.addStretch(1)
 
+        def _sync_lang_engine():
+            lang = self.cb_lang.currentData()
+            eng = self.cb_engine.currentData()
+            if lang == "zh" and eng == "parakeet":
+                for _i in range(self.cb_engine.count()):
+                    if self.cb_engine.itemData(_i) == "sensevoice":
+                        self.cb_engine.blockSignals(True)
+                        self.cb_engine.setCurrentIndex(_i)
+                        self.cb_engine.blockSignals(False)
+                        break
+            elif lang == "en" and eng == "sensevoice":
+                for _i in range(self.cb_engine.count()):
+                    if self.cb_engine.itemData(_i) == "parakeet":
+                        self.cb_engine.blockSignals(True)
+                        self.cb_engine.setCurrentIndex(_i)
+                        self.cb_engine.blockSignals(False)
+                        break
+            _sync_enabled()
+
         def _sync_enabled():
             self.cb_mic.setEnabled(self.cb_src.currentData() != "system")
-            use_para = self.cb_engine.currentData() == "parakeet" and self.cb_lang.currentData() in ("en", None)
-            self.cb_model.setEnabled(not use_para)
+            use_fast = (
+                (self.cb_engine.currentData() == "parakeet" and self.cb_lang.currentData() in ("en", None))
+                or (self.cb_engine.currentData() == "sensevoice" and self.cb_lang.currentData() in ("zh", None))
+            )
+            self.cb_model.setEnabled(not use_fast)
             is_ds = self.TR_VALUES[self.cb_tr.currentIndex()] == "deepseek"
             self.ed_key.setPlaceholderText(
                 "sk-...（只存在本机 config.json）"
@@ -2894,7 +2998,7 @@ class SettingsDialog(QDialog):
         self.cb_tr.currentIndexChanged.connect(lambda _i: _sync_enabled())
         self.cb_src.currentIndexChanged.connect(lambda _i: _sync_enabled())
         self.cb_engine.currentIndexChanged.connect(lambda _i: _sync_enabled())
-        self.cb_lang.currentIndexChanged.connect(lambda _i: _sync_enabled())
+        self.cb_lang.currentIndexChanged.connect(lambda _i: _sync_lang_engine())
         _sync_enabled()
         self.stack.addWidget(p0)
 
@@ -4702,18 +4806,28 @@ def main() -> int:
                      language=_cfg1.get("language", "en"),
                      engine=_cfg1.get("asr_engine", "parakeet"))
     _auto_gl = bool(cfg.get("auto_glossary", True))
-    if args.translator == "local":
-        factory = lambda: LocalMarian()
-    elif args.translator == "mymemory":
-        factory = lambda: MyMemory()
-    elif args.translator == "deepseek":
-        factory = lambda: DeepSeek(
-            args.key,
-            glossary=("" if _auto_gl else _active_glossary(cfg)),
-            target=cfg.get("target_lang", "zh"),
-        )
-    else:
-        factory = lambda: Translator()
+    _src_lang = _cfg1.get("language", "en")
+
+    def _make_translator(t_name: str, key: str, gl: str, lang: str | None, target: str = "zh"):
+        if lang == "zh":
+            if t_name == "deepseek" and key:
+                return DeepSeek(key, glossary=gl, target="zh", source_lang="zh")
+            return PassthroughTranslator()
+        if t_name == "local":
+            return LocalMarian()
+        if t_name == "mymemory":
+            return MyMemory()
+        if t_name == "deepseek" and key:
+            return DeepSeek(key, glossary=gl, target=target, source_lang="en")
+        return Translator()
+
+    factory = lambda: _make_translator(
+        args.translator,
+        args.key,
+        "" if _auto_gl else _active_glossary(cfg),
+        _src_lang,
+        cfg.get("target_lang", "zh"),
+    )
     tr = TranslatorWorker(factory)
 
     def _on_topic_update(gl: str, _matched: str, _topic: str):
@@ -4750,7 +4864,7 @@ def main() -> int:
 
     draft_tr.on_text = _on_draft
 
-    state = {"paused": False, "loading": True}
+    state = {"paused": False, "loading": True, "source_lang": _src_lang}
     state["draft_tr"] = draft_tr
     state["draft"] = None
 
@@ -4789,7 +4903,12 @@ def main() -> int:
         if state["loading"] and rec.ready:
             state["loading"] = False
             if not state.get("recording"):
-                label = "Parakeet" if rec.engine == "parakeet" else args.model
+                if rec.engine == "sensevoice":
+                    label = "SenseVoice 中文"
+                elif rec.engine == "parakeet":
+                    label = "Parakeet"
+                else:
+                    label = args.model
                 win.set_status(f"{label} · 监听中")
     timer = QTimer()
     timer.timeout.connect(check_ready)
@@ -4828,22 +4947,20 @@ def main() -> int:
             or new.get("api_key") != old.get("api_key")
             or _active_glossary(new) != _active_glossary(old)
             or bool(new.get("auto_glossary", True)) != bool(old.get("auto_glossary", True))
+            or new.get("language") != old.get("language")
         ):
             t = new.get("translator")
-            if t == "mymemory":
-                tr.reload(lambda: MyMemory())
-            elif t == "deepseek" and new.get("api_key"):
-                _ag = bool(new.get("auto_glossary", True))
-                tr.reload(
-                    lambda: DeepSeek(
-                        new["api_key"],
-                        glossary=("" if _ag else _active_glossary(new)),
-                    )
+            _ag = bool(new.get("auto_glossary", True))
+            _nl = new.get("language", "en")
+            tr.reload(
+                lambda: _make_translator(
+                    t,
+                    new.get("api_key", ""),
+                    "" if _ag else _active_glossary(new),
+                    _nl,
+                    new.get("target_lang", "zh"),
                 )
-            elif t == "local":
-                tr.reload(lambda: LocalMarian())
-            else:
-                tr.reload(lambda: Translator())
+            )
 
         if any(new.get(k) != old.get(k) for k in ("model", "device", "asr_engine", "language")):
             if _ask(win, "需要重启", "识别设置或麦克风改了，要现在重启吗？", "现在重启", "稍后"):
@@ -4885,6 +5002,9 @@ def main() -> int:
     holder = {"dir": None, "transcript": ""}
 
     def _submit_draft(en: str):
+        if state.get("source_lang") == "zh":
+            bridge.draft.emit("", en)
+            return
         if not getattr(win, "draft_zh", True):
             bridge.draft.emit(en, "")
             return
@@ -4904,7 +5024,7 @@ def main() -> int:
         # 草稿链路：本地流式识别 + 本地翻译（不花钱、不上网）
         try:
             if state.get("draft") is None:
-                state["draft"] = DraftStreamer()
+                state["draft"] = DraftStreamer(source_lang=state.get("source_lang", "en"))
                 state["draft"].on_draft = _submit_draft
             else:
                 state["draft"].reset()
@@ -5067,6 +5187,9 @@ def main() -> int:
 
     def _retranslate_all(text: str, key: str, folder: str) -> None:
         """下课后按全文语境把逐句译文重译一遍，写 transcript_zh.md。"""
+        if _load_config().get("language") == "zh":
+            _log("中文课模式，跳过英译中批量重译")
+            return
         try:
             en_lines = []
             for raw in text.splitlines():
@@ -5233,7 +5356,7 @@ def main() -> int:
 
     def _model_watch():
         """模型没加载完时，把下载/加载进度显示出来，别让人以为卡死。"""
-        loaded = (getattr(rec, "model", None) is not None) or (getattr(rec, "para", None) is not None)
+        loaded = rec.ready
         if loaded:
             if not state.get("model_ready"):
                 state["model_ready"] = True
