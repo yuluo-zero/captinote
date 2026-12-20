@@ -1020,6 +1020,161 @@ def _sentence_case(s: str) -> str:
     return s[:1].upper() + s[1:] if s else s
 
 
+_SHERPA_MODELS: dict[str, dict] = {
+    "sense-voice": {
+        "label": "中文识别模型 SenseVoice",
+        "repo": "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+        "files": ["model.int8.onnx", "tokens.txt"],
+        "size_mb": 228,
+    },
+    "parakeet-v2-int8": {
+        "label": "英语识别模型 Parakeet",
+        "repo": "csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+        "files": ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"],
+        "size_mb": 630,
+    },
+    "stream-zip-bi": {
+        "label": "实时草稿模型",
+        "repo": "csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
+        "files": [
+            "encoder-epoch-99-avg-1.int8.onnx",
+            "decoder-epoch-99-avg-1.int8.onnx",
+            "joiner-epoch-99-avg-1.int8.onnx",
+            "tokens.txt",
+        ],
+        "size_mb": 190,
+    },
+}
+_MODEL_DL_STATUS: dict[str, str] = {"text": ""}
+_MODEL_DL_LOCKS_GUARD = threading.Lock()
+_MODEL_DL_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _has_sherpa_model(key: str, base_dir: str | None = None) -> bool:
+    meta = _SHERPA_MODELS.get(key)
+    if not meta:
+        return False
+    d = os.path.join(base_dir or MODEL_DIR, key)
+    try:
+        return all(
+            os.path.isfile(os.path.join(d, fn))
+            and os.path.getsize(os.path.join(d, fn)) > 0
+            for fn in meta["files"]
+        )
+    except OSError:
+        return False
+
+
+def _download_file_resumable(
+    urls_and_env: list[tuple[str, bool]],
+    dst: str,
+    label: str,
+    prev_bytes: int,
+    total_est_bytes: int,
+) -> int:
+    import requests
+
+    part = dst + ".part"
+    last_exc: Exception | None = None
+    for url, use_env in urls_and_env:
+        try:
+            s = requests.Session()
+            s.trust_env = use_env
+            existing = os.path.getsize(part) if os.path.isfile(part) else 0
+            headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
+            with s.get(url, headers=headers, stream=True, timeout=(10, 30), allow_redirects=True) as r:
+                if r.status_code == 416 and existing > 0:
+                    os.replace(part, dst)
+                    return existing
+                if r.status_code not in (200, 206):
+                    raise RuntimeError(f"HTTP {r.status_code}")
+                resume = (r.status_code == 206 and existing > 0)
+                mode = "ab" if resume else "wb"
+                start = existing if resume else 0
+                expected = None
+                if resume:
+                    cr = r.headers.get("Content-Range", "")
+                    if "/" in cr:
+                        tot_s = cr.rsplit("/", 1)[-1].strip()
+                        if tot_s.isdigit():
+                            expected = int(tot_s)
+                if expected is None:
+                    cl = r.headers.get("Content-Length", "").strip()
+                    if cl.isdigit():
+                        expected = start + int(cl)
+                written = start
+                last_ui = 0.0
+                with open(part, mode) as f:
+                    for chunk in r.iter_content(chunk_size=256 * 1024):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        written += len(chunk)
+                        now = time.time()
+                        if now - last_ui >= 0.3:
+                            last_ui = now
+                            done_mb = (prev_bytes + written) / (1024 * 1024)
+                            tot_b = max(total_est_bytes, prev_bytes + (expected or written))
+                            tot_mb = max(1.0, tot_b / (1024 * 1024))
+                            _MODEL_DL_STATUS["text"] = f"首次下载 {label}（{done_mb:.0f} / {tot_mb:.0f} MB）…"
+                if written <= 0 or (expected is not None and written != expected):
+                    raise RuntimeError(f"大小不完整 {written}/{expected}")
+                os.replace(part, dst)
+                return written
+        except Exception as exc:
+            last_exc = exc
+            _log(f"下载重试 {os.path.basename(dst)} ({'代理' if use_env else '直连'}): {exc.__class__.__name__}: {exc}")
+    raise last_exc or RuntimeError(f"下载失败: {os.path.basename(dst)}")
+
+
+def _ensure_sherpa_model(key: str, base_dir: str | None = None) -> str:
+    meta = _SHERPA_MODELS[key]
+    dest_dir = os.path.join(base_dir or MODEL_DIR, key)
+    if _has_sherpa_model(key, base_dir):
+        return dest_dir
+    with _MODEL_DL_LOCKS_GUARD:
+        lock = _MODEL_DL_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        if _has_sherpa_model(key, base_dir):
+            return dest_dir
+        os.makedirs(dest_dir, exist_ok=True)
+        label = meta["label"]
+        repo = meta["repo"]
+        size_mb = meta["size_mb"]
+        total_est = int(size_mb * 1024 * 1024)
+        ep = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
+        candidates = [
+            (ep, False),
+            (ep, True),
+            ("https://huggingface.co", True),
+            ("https://huggingface.co", False),
+        ]
+        mirrors: list[tuple[str, bool]] = []
+        seen: set[tuple[str, bool]] = set()
+        for item in candidates:
+            if item not in seen:
+                seen.add(item)
+                mirrors.append(item)
+        _log(f"首次下载 {label}（约 {size_mb} MB），来源 {ep}…")
+        _MODEL_DL_STATUS["text"] = f"首次下载 {label}（0 / {size_mb} MB）…"
+        try:
+            done_bytes = 0
+            for fn in meta["files"]:
+                dst = os.path.join(dest_dir, fn)
+                if os.path.isfile(dst) and os.path.getsize(dst) > 0:
+                    done_bytes += os.path.getsize(dst)
+                    continue
+                urls_and_env = [
+                    (f"{base}/" f"{repo}/resolve/main/{fn}", use_env)
+                    for base, use_env in mirrors
+                ]
+                done_bytes += _download_file_resumable(urls_and_env, dst, label, done_bytes, total_est)
+            _log(f"模型下载完成: {label} → {dest_dir}")
+        finally:
+            _MODEL_DL_STATUS["text"] = ""
+    return dest_dir
+
+
 class DraftStreamer:
     """流式草稿：边说边出，攒够一定长度或停顿够久才输出，避免碎成一片。"""
 
@@ -1027,7 +1182,7 @@ class DraftStreamer:
         import sherpa_onnx
 
         self.source_lang = source_lang or "en"
-        d = model_dir or os.path.join(ROOT, "models", "stream-zip-bi")
+        d = model_dir or _ensure_sherpa_model("stream-zip-bi")
         self.rec = sherpa_onnx.OnlineRecognizer.from_transducer(
             tokens=os.path.join(d, "tokens.txt"),
             encoder=os.path.join(d, "encoder-epoch-99-avg-1.int8.onnx"),
@@ -1081,6 +1236,103 @@ class DraftStreamer:
                 self.on_draft(text)
 
 
+class SenseVoiceDraftStreamer:
+    """中文课实时草稿：复用 Recognizer.sv 滚动解码，自带标点且零叠字、零额外内存。"""
+
+    def __init__(self, rec: "Recognizer", refresh_s: float = 0.45, max_s: float = 12.0):
+        self.rec = rec
+        self.on_draft = None
+        self.refresh_s = refresh_s
+        self.max_samples = int(max_s * SR)
+        self.min_samples = int(0.6 * SR)
+        self.min_new_samples = int(0.35 * SR)
+        self._lock = threading.Lock()
+        self._chunks: list[np.ndarray] = []
+        self._total_samples = 0
+        self._new_samples = 0
+        self._gen = 0
+        self._last_text = ""
+        self._last_decode_t = 0.0
+        self._closed = False
+        self._wake = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def feed(self, chunk: np.ndarray):
+        if chunk is None or len(chunk) == 0:
+            return
+        c = np.asarray(chunk, dtype=np.float32).copy()
+        should_wake = False
+        with self._lock:
+            if self._closed:
+                return
+            self._chunks.append(c)
+            n = len(c)
+            self._total_samples += n
+            self._new_samples += n
+            while self._total_samples > self.max_samples and self._chunks:
+                old = self._chunks.pop(0)
+                self._total_samples -= len(old)
+            if (
+                self._total_samples >= self.min_samples
+                and self._new_samples >= self.min_new_samples
+                and (time.time() - self._last_decode_t) >= self.refresh_s
+                and float(np.max(np.abs(c))) > 0.004
+            ):
+                should_wake = True
+        if should_wake:
+            self._wake.set()
+
+    def reset(self):
+        with self._lock:
+            self._chunks.clear()
+            self._total_samples = 0
+            self._new_samples = 0
+            self._last_text = ""
+            self._gen += 1
+            self._last_decode_t = 0.0
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._gen += 1
+            self._chunks.clear()
+            self._total_samples = 0
+            self._new_samples = 0
+        self._wake.set()
+
+    def _loop(self):
+        while True:
+            self._wake.wait(timeout=0.5)
+            self._wake.clear()
+            with self._lock:
+                if self._closed:
+                    break
+                if (
+                    self.rec.sv is None
+                    or self._total_samples < self.min_samples
+                    or self._new_samples == 0
+                ):
+                    continue
+                gen = self._gen
+                audio = np.concatenate(self._chunks)
+                self._new_samples = 0
+                self._last_decode_t = time.time()
+            text = self.rec.decode_sv_draft(audio)
+            if not text:
+                continue
+            text = text.strip()
+            if len(re.sub(r"[\s，。！？、,.!?]", "", text)) < 2 or _is_filler_only(text):
+                continue
+            with self._lock:
+                if self._closed or gen != self._gen or text == self._last_text:
+                    continue
+                self._last_text = text
+                cb = self.on_draft
+            if cb:
+                cb(text)
+
+
 class Recognizer:
     def __init__(self, model_name: str, threads: int, prompt: str,
                  language: str | None = "en", engine: str = "parakeet"):
@@ -1089,8 +1341,11 @@ class Recognizer:
         self.prompt = prompt
         self.language = None if language is None else (language or "en")
         self.engine = engine
+        if self.engine == "parakeet" and self.language == "zh":
+            self.engine = "sensevoice"
         self.para = None
         self.sv = None
+        self._sv_lock = threading.Lock()
         self.model: WhisperModel | None = None
         self.jobs: queue.Queue = queue.Queue()
         self.on_text = None
@@ -1102,9 +1357,8 @@ class Recognizer:
         return self.model is not None or self.para is not None or self.sv is not None
 
     def _load(self):
-        if self.engine == "parakeet" and self.language == "zh":
+        if self.engine == "sensevoice" and self.language == "zh":
             _log("中文课模式，自动使用 SenseVoice")
-            self.engine = "sensevoice"
         elif self.engine == "parakeet" and self.language not in ("en", None):
             _log("非英语课程，自动使用 Whisper")
             self.engine = "whisper"
@@ -1112,7 +1366,7 @@ class Recognizer:
             try:
                 import sherpa_onnx
 
-                d = os.path.join(MODEL_DIR, "sense-voice")
+                d = _ensure_sherpa_model("sense-voice")
                 self.sv = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                     model=os.path.join(d, "model.int8.onnx"),
                     tokens=os.path.join(d, "tokens.txt"),
@@ -1131,7 +1385,7 @@ class Recognizer:
             try:
                 import sherpa_onnx
 
-                d = os.path.join(MODEL_DIR, "parakeet-v2-int8")
+                d = _ensure_sherpa_model("parakeet-v2-int8")
                 self.para = sherpa_onnx.OfflineRecognizer.from_transducer(
                     encoder=os.path.join(d, "encoder.int8.onnx"),
                     decoder=os.path.join(d, "decoder.int8.onnx"),
@@ -1171,6 +1425,21 @@ class Recognizer:
         if self.jobs.qsize() < 4:
             self.jobs.put((audio, ctx, skip))
 
+    def decode_sv_draft(self, audio: np.ndarray) -> str | None:
+        if self.sv is None or audio is None or len(audio) < int(SR * 0.4):
+            return None
+        if not self._sv_lock.acquire(timeout=0.05):
+            return None
+        try:
+            st = self.sv.create_stream()
+            st.accept_waveform(SR, audio)
+            self.sv.decode_stream(st)
+            return st.result.text.strip()
+        except Exception:
+            return None
+        finally:
+            self._sv_lock.release()
+
     def _work(self):
         while True:
             audio, ctx, skip = self.jobs.get()
@@ -1180,9 +1449,10 @@ class Recognizer:
             feed = audio if not ctx_n else np.concatenate([ctx, audio])
             if self.engine == "sensevoice" and self.sv is not None:
                 try:
-                    st = self.sv.create_stream()
-                    st.accept_waveform(SR, audio)
-                    self.sv.decode_stream(st)
+                    with self._sv_lock:
+                        st = self.sv.create_stream()
+                        st.accept_waveform(SR, audio)
+                        self.sv.decode_stream(st)
                     text = _dedupe_boundary(getattr(self, "_last_out", ""), st.result.text.strip())
                     if len(re.sub(r"[\s，。！？、,.!?]", "", text)) >= 2 and self.on_text:
                         self._last_out = text
@@ -5564,6 +5834,12 @@ def main() -> int:
 
     def _shutdown() -> None:
         _stop_mic()
+        ds = state.get("draft")
+        if ds is not None and hasattr(ds, "close"):
+            try:
+                ds.close()
+            except Exception:
+                pass
         if session is not None:
             session.close()
 
@@ -5591,11 +5867,35 @@ def main() -> int:
             tr.tr.glossary = "" if _ag else _active_glossary(_rcfg)
         session = Session()
 
-        # 草稿链路：本地流式识别 + 本地翻译（不花钱、不上网）
+        # 草稿链路：中文课复用 SenseVoice 滚动解码（自带标点、零叠字、零额外内存）；
+        # 其他模式走本地流式草稿模型（缺失时后台自动下载，不阻塞界面）
         try:
-            if state.get("draft") is None:
-                state["draft"] = DraftStreamer(source_lang=state.get("source_lang", "en"))
-                state["draft"].on_draft = _submit_draft
+            if state.get("source_lang") == "zh" and rec.engine == "sensevoice":
+                if state.get("draft") is None:
+                    state["draft"] = SenseVoiceDraftStreamer(rec)
+                    state["draft"].on_draft = _submit_draft
+                else:
+                    state["draft"].reset()
+            elif state.get("draft") is None:
+                if _has_sherpa_model("stream-zip-bi"):
+                    state["draft"] = DraftStreamer(source_lang=state.get("source_lang", "en"))
+                    state["draft"].on_draft = _submit_draft
+                elif not state.get("draft_loading"):
+                    state["draft_loading"] = True
+                    _dl_lang = state.get("source_lang", "en")
+
+                    def _bg_load_draft():
+                        try:
+                            ds = DraftStreamer(source_lang=_dl_lang)
+                            ds.on_draft = _submit_draft
+                            state["draft"] = ds
+                        except Exception as exc:
+                            _log(f"草稿模型加载失败 {exc.__class__.__name__}: {exc}")
+                            state["draft"] = None
+                        finally:
+                            state["draft_loading"] = False
+
+                    threading.Thread(target=_bg_load_draft, daemon=True).start()
             else:
                 state["draft"].reset()
         except Exception:
@@ -5926,6 +6226,10 @@ def main() -> int:
 
     def _model_watch():
         """模型没加载完时，把下载/加载进度显示出来，别让人以为卡死。"""
+        dl_txt = _MODEL_DL_STATUS.get("text", "")
+        if dl_txt:
+            win.set_status(dl_txt, "#fbbf24")
+            return
         loaded = rec.ready
         if loaded:
             if not state.get("model_ready"):
@@ -5951,7 +6255,7 @@ def main() -> int:
         if mb > 50:
             win.set_status(f"正在加载识别模型… 已就位 {mb} MB", "#fbbf24")
         else:
-            win.set_status("首次启动：正在下载识别模型（约 1.6 GB），请保持联网…", "#fbbf24")
+            win.set_status("首次启动：正在下载识别模型，请保持联网…", "#fbbf24")
 
     _model_timer = QTimer()
     _model_timer.timeout.connect(_model_watch)
@@ -6130,6 +6434,8 @@ def main() -> int:
             window_start = max(0.0, state["pos"] - feed_len)
             skip = max(0.0, state.get("emitted", 0.0) - window_start)
             rec.submit(piece, ctx, skip)
+            if isinstance(state.get("draft"), SenseVoiceDraftStreamer):
+                state["draft"].reset()
             state["ctx"] = piece[-SR * 3:].copy()
             state["emitted"] = state["pos"]
         ds = state.get("draft")
