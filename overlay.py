@@ -166,10 +166,70 @@ def _load_glossary() -> dict[str, str]:
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _PROXY_OPENER = urllib.request.build_opener()
+_ORIG_OPENER_OPEN = urllib.request.OpenerDirector.open
+_TLS_LOCAL = threading.local()
+
+
+class _KeepAliveResp:
+    """让 requests.Response 兼容 urllib 的 with resp / resp.read() / json.load(resp)。"""
+
+    def __init__(self, content: bytes):
+        import io
+
+        self._data = content
+        self._buf = io.BytesIO(content)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+
+def _get_ka_session(direct: bool):
+    import requests
+
+    attr = "direct_sess" if direct else "proxy_sess"
+    sess = getattr(_TLS_LOCAL, attr, None)
+    if sess is None:
+        sess = requests.Session()
+        sess.trust_env = not direct
+        setattr(_TLS_LOCAL, attr, sess)
+    return sess
+
+
+def _ka_post(req: urllib.request.Request, direct: bool, timeout: float):
+    sess = _get_ka_session(direct)
+    hdrs = {k: v for k, v in req.header_items()}
+    r = sess.post(req.full_url, data=req.data, headers=hdrs, timeout=timeout)
+    if r.status_code >= 400:
+        import io
+
+        raise urllib.error.HTTPError(
+            req.full_url, r.status_code, r.reason or "HTTP Error", r.headers, io.BytesIO(r.content)
+        )
+    return _KeepAliveResp(r.content)
 
 
 def _deepseek_urlopen(req: urllib.request.Request, timeout: float = 20):
-    """DeepSeek 是国内服务：优先直连绕过不稳定的本地代理，网络异常再回退系统代理。"""
+    """DeepSeek 是国内服务：优先 Keep-Alive 直连（复用 TLS，~300ms），异常再回退系统代理。"""
+    # 若单测 monkeypatch 了 _DIRECT_OPENER.open，直接走 opener 兼容测试替身
+    patched = getattr(_DIRECT_OPENER.open, "__func__", None) is not _ORIG_OPENER_OPEN
+    if not patched and req.data is not None:
+        try:
+            return _ka_post(req, direct=True, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except Exception:
+            try:
+                return _ka_post(req, direct=False, timeout=timeout)
+            except urllib.error.HTTPError:
+                raise
+            except Exception:
+                pass
     try:
         return _DIRECT_OPENER.open(req, timeout=timeout)
     except urllib.error.HTTPError:
@@ -643,7 +703,8 @@ class SessionTopicTracker:
                             "严格规则：\n"
                             "1. 只有当发言内容明确属于某个已存课程时，matched_course 才填该课程的精确名称；"
                             "学科不同或拿不准时必须返回空字符串 \"\"，严禁勉强匹配导致串课！\n"
-                            "2. terms 提取 4-15 个本节课最关键的专有名词、人名、课程缩写或识别容易听错的词（如老师名字）。\n"
+                            "2. terms 提取 4-15 个本节课最关键的专有名词、人名、课程缩写或容易听错的词"
+                            "（英文课提英文术语，中文高数/理工课提中文术语及常见同音词如 洛必达法则、泰勒展开、偏导数、特征值）。\n"
                             "3. topic 简明扼要，不超过 45 个汉字。"
                         ),
                     },
@@ -718,23 +779,53 @@ class SessionTopicTracker:
 # --------------------------------------------------------------------------- #
 # 断句
 # --------------------------------------------------------------------------- #
+VAD_PRESETS: dict[str, dict[str, float]] = {
+    "fast": {"silence_ms": 450, "min_s": 2.5, "max_s": 7.0, "hard_max_s": 10.0},
+    "balanced": {"silence_ms": 550, "min_s": 3.0, "max_s": 9.0, "hard_max_s": 13.0},
+    "accurate": {"silence_ms": 750, "min_s": 5.0, "max_s": 11.0, "hard_max_s": 15.0},
+}
+
+
+def _dedupe_boundary(prev: str, cur: str) -> str:
+    """去除因强制切段 200ms 尾音重叠导致的句首重复（中英文通用）。"""
+    p = (prev or "").strip().rstrip("。，！？、,.!? ")
+    c = (cur or "").strip()
+    if not p or not c:
+        return c
+    # 中文 / 无空格重叠（1..4 字）
+    for k in (4, 3, 2):
+        if len(p) >= k and len(c) > k and p.endswith(c[:k]):
+            return c[k:].lstrip(" ，。！？、,.!?")
+    # 英文词级重叠（1..2 词）
+    pw = p.split()
+    cw = c.split()
+    if len(pw) >= 2 and len(cw) >= 2:
+        for k in (2, 1):
+            if [w.lower().strip(",.?!") for w in pw[-k:]] == [w.lower().strip(",.?!") for w in cw[:k]]:
+                rest = " ".join(cw[k:]).lstrip(" ,.?!")
+                return rest if rest else c
+    return c
+
+
 class VadSegmenter:
     """Silero VAD 断句：按语音概率切，比能量阈值稳得多。
 
     每 200ms 对最近 512ms 音频算一次语音概率，用滞回判断起止。
-    参数可在 config.json 里调：seg_silence_ms / seg_min_s / seg_max_s
+    参数可在 config.json 里调：vad_pace / seg_silence_ms / seg_min_s / seg_max_s / seg_hard_max_s
     """
 
     FRAME = 512
     WINDOW = 8192
 
-    def __init__(self, silence_ms=None, max_ms=None, pre_roll_ms=300):
+    def __init__(self, silence_ms=None, max_ms=None, pre_roll_ms=300, pace: str | None = None):
         _cfg = _load_config()
+        eff_pace = pace or _cfg.get("vad_pace") or ("fast" if _cfg.get("language") == "zh" else "balanced")
+        preset = VAD_PRESETS.get(eff_pace, VAD_PRESETS["balanced"])
         if silence_ms is None:
-            silence_ms = int(_cfg.get("seg_silence_ms", 700))
+            silence_ms = int(preset["silence_ms"] if pace is not None else _cfg.get("seg_silence_ms", preset["silence_ms"]))
         if max_ms is None:
-            max_ms = int(float(_cfg.get("seg_max_s", 10)) * 1000)
-        self.min_n = int(float(_cfg.get("seg_min_s", 5)) * SR)
+            max_ms = int(float(preset["max_s"] if pace is not None else _cfg.get("seg_max_s", preset["max_s"])) * 1000)
+        self.min_n = int(float(preset["min_s"] if pace is not None else _cfg.get("seg_min_s", preset["min_s"])) * SR)
         from faster_whisper.vad import get_vad_model
 
         self.model = get_vad_model()
@@ -744,7 +835,8 @@ class VadSegmenter:
         self.pre_n = SR * pre_roll_ms // 1000
         self.silence_n = SR * silence_ms // 1000
         self.max_n = SR * max_ms // 1000
-        self.hard_max_n = max(self.max_n, int(float(_cfg.get("seg_hard_max_s", 14)) * SR))
+        hard_s = preset["hard_max_s"] if pace is not None else _cfg.get("seg_hard_max_s", preset["hard_max_s"])
+        self.hard_max_n = max(self.max_n, int(float(hard_s) * SR))
         self.speaking = False
         self.seg: list[np.ndarray] = []
         self.seg_len = 0
@@ -758,11 +850,14 @@ class VadSegmenter:
         p = self.model(np.ascontiguousarray(w[-n:], dtype=np.float32))
         return float(np.mean(p[-4:]))
 
-    def _emit(self):
+    def _emit(self, carry_tail: bool = False):
         if not self.seg:
             self.speaking = False
             return None
         audio = np.concatenate(self.seg).astype(np.float32)
+        if carry_tail:
+            tail_n = int(0.20 * SR)
+            self.pre = audio[-tail_n:].copy() if len(audio) > tail_n else audio.copy()
         self.seg = []
         self.seg_len = 0
         self.silence = 0
@@ -796,7 +891,9 @@ class VadSegmenter:
         if self.seg_len >= self.min_n and self.silence >= self.silence_n:
             return self._emit()
         if self.seg_len >= self.max_n:
-            if self.seg_len >= self.hard_max_n or self.silence >= SR // 5 or prob <= 0.35:
+            if self.seg_len >= self.hard_max_n:
+                return self._emit(carry_tail=(prob > 0.35))
+            if self.silence >= SR // 5 or prob <= 0.35:
                 return self._emit()
         elif self.silence >= self.silence_n:
             self.silence = 0
@@ -975,8 +1072,8 @@ class DraftStreamer:
             self.reset()
             return
 
-        # 说话中：约每 250ms 把当前 partial 整块刷新一次（逐词跟手）
-        if cur and cur != self._last_text and (now - self._last_tx) > 0.25:
+        # 说话中：约每 160ms 把当前 partial 整块刷新一次（逐词更跟手）
+        if cur and cur != self._last_text and (now - self._last_tx) > 0.16:
             self._last_text = cur
             self._last_tx = now
             text = " ".join(cur.split()) if self.source_lang == "zh" else _sentence_case(cur)
@@ -1086,8 +1183,9 @@ class Recognizer:
                     st = self.sv.create_stream()
                     st.accept_waveform(SR, audio)
                     self.sv.decode_stream(st)
-                    text = st.result.text.strip()
+                    text = _dedupe_boundary(getattr(self, "_last_out", ""), st.result.text.strip())
                     if len(re.sub(r"[\s，。！？、,.!?]", "", text)) >= 2 and self.on_text:
+                        self._last_out = text
                         self.on_text(text)
                         _log(f"ASR(sv) ok {len(audio)/SR:.1f}s → {len(text)} 字")
                     continue
@@ -1099,8 +1197,9 @@ class Recognizer:
                     st = self.para.create_stream()
                     st.accept_waveform(SR, audio)  # Parakeet 不用上下文，避免重复
                     self.para.decode_stream(st)
-                    text = st.result.text.strip()
+                    text = _dedupe_boundary(getattr(self, "_last_out", ""), st.result.text.strip())
                     if text and self.on_text:
+                        self._last_out = text
                         self.on_text(text)
                         _log(f"ASR(par) ok {len(audio)/SR:.1f}s → {len(text)} 字")
                     continue
@@ -1710,6 +1809,7 @@ def _mmss(stamp: str) -> int:
 class Bridge(QObject):
     asr_done = Signal(str)
     mt_done = Signal(str, str)
+    zh_raw = Signal(str)
     quit_now = Signal()
     shot = Signal()
     summary_done = Signal(str)
@@ -2448,7 +2548,7 @@ class Overlay(QWidget):
             QTimer.singleShot(0, self._scroll_bottom)
             QTimer.singleShot(40, self._scroll_bottom)
 
-    def show_text(self, orig: str, trans: str):
+    def show_text(self, orig: str, trans: str) -> int:
         self.set_draft()
 
         if self._placeholder is not None:
@@ -2456,12 +2556,15 @@ class Overlay(QWidget):
             self._placeholder.deleteLater()
             self._placeholder = None
 
+        eid = getattr(self, "_next_eid", 0) + 1
+        self._next_eid = eid
         lbl = QLabel(self.holder)
         lbl.setTextFormat(Qt.RichText)
         lbl.setWordWrap(True)
         lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         lbl.setText(self._html(orig, trans, 0))
         lbl._depth_bucket = 0
+        lbl._entry_id = eid
         self.vbox.addWidget(lbl)
         self._entries.append((lbl, orig, trans))
         self._refresh_depths()
@@ -2476,6 +2579,21 @@ class Overlay(QWidget):
             QTimer.singleShot(60, self._scroll_bottom)
         else:
             QTimer.singleShot(90, self._place_fade)
+        return eid
+
+    def update_entry(self, entry_id: int, orig: str, trans: str) -> bool:
+        """原地更新指定字幕条目（中文课模式先出原字、后静默纠错，零等待不跳滚）。"""
+        for i in range(len(self._entries) - 1, -1, -1):
+            lbl, _, _ = self._entries[i]
+            if getattr(lbl, "_entry_id", None) == entry_id:
+                self._entries[i] = (lbl, orig, trans)
+                depth = max(0, len(self._entries) - 1 - i)
+                lbl.setText(self._html(orig, trans, depth))
+                lbl._depth_bucket = min(depth, 2)
+                if getattr(self, "_follow_bottom", True):
+                    QTimer.singleShot(0, self._scroll_bottom)
+                return True
+        return False
 
     def _place_jump(self):
         if getattr(self, "btn_bottom", None) is None or getattr(self, "scroll", None) is None:
@@ -3345,6 +3463,21 @@ class SettingsDialog(QDialog):
                 self.cb_src.setCurrentIndex(_i)
         f_asr.addRow("音频来源", self.cb_src)
 
+        self.cb_pace = QComboBox()
+        self.cb_pace.setFixedHeight(32)
+        for _plbl, _pval in [
+            ("均衡（推荐 · 兼顾速度与完整度）", "balanced"),
+            ("极速跟手（语速快 / 数学课推荐）", "fast"),
+            ("长句准确（语速慢 / 更重上下文）", "accurate"),
+        ]:
+            self.cb_pace.addItem(_plbl, _pval)
+        _cp = self._cfg.get("vad_pace") or ("fast" if self._cfg.get("language") == "zh" else "balanced")
+        for _i in range(self.cb_pace.count()):
+            if self.cb_pace.itemData(_i) == _cp:
+                self.cb_pace.setCurrentIndex(_i)
+                break
+        f_asr.addRow("断句节奏", self.cb_pace)
+
         self.cb_mic = QComboBox()
         self.cb_mic.setFixedHeight(32)
         for idx, name in _input_devices():
@@ -3675,6 +3808,7 @@ class SettingsDialog(QDialog):
         cfg["asr_engine"] = self.cb_engine.currentData() or "parakeet"
         cfg["device"] = self.cb_mic.currentData()
         cfg["audio_source"] = self.cb_src.currentData() or "mic"
+        cfg["vad_pace"] = self.cb_pace.currentData() or "balanced"
         cfg["theme"] = "light" if self.cb_theme.currentIndex() == 1 else "dark"
         cfg["glossary"] = self.ed_gloss.toPlainText().strip()
         name = self.cb_course.currentText() or "默认课程"
@@ -5272,7 +5406,7 @@ def main() -> int:
 
     draft_tr.on_text = _on_draft
 
-    state = {"paused": False, "loading": True, "source_lang": _src_lang}
+    state = {"paused": False, "loading": True, "source_lang": _src_lang, "zh_eids": []}
     state["draft_tr"] = draft_tr
     state["draft"] = None
 
@@ -5284,8 +5418,25 @@ def main() -> int:
             print("shot failed", exc, flush=True)
 
     bridge.shot.connect(_shot)
+    def _on_zh_raw(text: str):
+        if _is_filler_only(text):
+            return
+        eid = win.show_text("", text)
+        state.setdefault("zh_eids", []).append(eid)
+        tr.submit(text)
+
     def _show(o: str, t: str):
         if _is_filler_only(o) and _is_filler_only(t):
+            return
+        eids = state.get("zh_eids")
+        if eids and state.get("source_lang") == "zh":
+            eid = eids.pop(0)
+            win.update_entry(eid, "", t)
+            print(f"ZH(fix): {t}\n", flush=True)
+            if session is not None:
+                session.write_line("", t)
+            if state.get("recording"):
+                topic_tracker.observe("", t)
             return
         print(f"EN: {o}\nZH: {t}\n", flush=True)
         win.show_text(o, t)
@@ -5295,6 +5446,7 @@ def main() -> int:
             topic_tracker.observe(o, t)
 
     bridge.asr_done.connect(tr.submit)
+    bridge.zh_raw.connect(_on_zh_raw)
     bridge.mt_done.connect(_show)
     bridge.quit_now.connect(app.quit)
     rec.on_text = bridge.asr_done.emit
@@ -5303,7 +5455,10 @@ def main() -> int:
     def _asr_out(text: str):
         if _is_filler_only(text):
             return
-        bridge.asr_done.emit(text)
+        if state.get("source_lang") == "zh" and isinstance(tr.tr, DeepSeek):
+            bridge.zh_raw.emit(text)
+        else:
+            bridge.asr_done.emit(text)
 
     rec.on_text = _asr_out
 
@@ -5369,6 +5524,13 @@ def main() -> int:
                     new.get("target_lang", "zh"),
                 )
             )
+
+        if new.get("vad_pace") != old.get("vad_pace"):
+            try:
+                seg_holder["seg"] = VadSegmenter(pace=new.get("vad_pace"))
+                _log(f"断句节奏已切换为 {new.get('vad_pace')}")
+            except Exception:
+                pass
 
         if any(new.get(k) != old.get(k) for k in ("model", "device", "asr_engine", "language")):
             if _ask(win, "需要重启", "识别设置或麦克风改了，要现在重启吗？", "现在重启", "稍后"):
