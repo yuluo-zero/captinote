@@ -54,6 +54,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QSlider,
     QListWidget,
     QListWidgetItem,
@@ -113,6 +114,8 @@ BLOCK = 1600  # 100 ms
 
 EDGE = 9           # 边缘感应宽度
 MIN_W, MIN_H = 340, 220
+APP_VERSION = "0.2.0"
+GITHUB_REPO = "yuluo-zero/captinote"
 
 # 提示词会被 Whisper 漏进输出（听不清时拿它填空），所以这里不塞术语表。
 # 术语只能靠翻译层，或识别后纠正。
@@ -2593,6 +2596,404 @@ def _input_devices() -> list[tuple[object, str]]:
     return out
 
 
+def _parse_ver(v: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", str(v or ""))
+    return tuple(int(x) for x in nums[:4]) if nums else (0,)
+
+
+def _git_blob_sha(path: str) -> str:
+    import hashlib
+
+    with open(path, "rb") as f:
+        data = f.read()
+    hdr = f"blob {len(data)}\0".encode("ascii")
+    return hashlib.sha1(hdr + data).hexdigest()
+
+
+def _check_update_info(target_file: str | None = None) -> dict:
+    """检查 GitHub 最新 Release（便携版）与 main 分支 overlay.py（源码版）。"""
+    frozen = bool(getattr(sys, "frozen", False))
+    mode = "portable" if frozen else "source"
+    info = {
+        "mode": mode,
+        "current_ver": APP_VERSION,
+        "release_tag": "",
+        "release_url": f"https://github.com/{GITHUB_REPO}/releases/latest",
+        "release_notes": "",
+        "zip_url": "",
+        "latest_label": f"v{APP_VERSION}",
+        "notes": "",
+        "download_url": "",
+        "has_update": False,
+    }
+    headers = {"User-Agent": "CaptiNote-Updater", "Accept": "application/vnd.github+json"}
+
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest", headers=headers
+        )
+        with _proxy_then_direct_urlopen(req, timeout=10) as resp:
+            rel = json.load(resp)
+        info["release_tag"] = str(rel.get("tag_name") or "").strip()
+        if rel.get("html_url"):
+            info["release_url"] = str(rel["html_url"])
+        info["release_notes"] = str(rel.get("body") or "").strip()
+        for asset in rel.get("assets") or []:
+            nm = str(asset.get("name") or "")
+            if nm.lower().endswith(".zip") and asset.get("browser_download_url"):
+                info["zip_url"] = str(asset["browser_download_url"])
+                break
+    except Exception as exc:
+        _log(f"检查 Release 失败 {exc.__class__.__name__}: {exc}")
+
+    if frozen:
+        tag = info["release_tag"]
+        info["latest_label"] = tag or f"v{APP_VERSION}"
+        info["download_url"] = info["zip_url"]
+        info["notes"] = info["release_notes"] or "暂无更新说明。"
+        info["has_update"] = bool(tag) and (_parse_ver(tag) > _parse_ver(APP_VERSION))
+        return info
+
+    # 源码模式：同时比对 GitHub main 上的 overlay.py blob SHA 和最新提交说明
+    local_file = target_file or os.path.abspath(__file__)
+    local_sha = _git_blob_sha(local_file) if os.path.isfile(local_file) else ""
+    remote_blob_sha = ""
+    raw_url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/overlay.py"
+    commit_line = ""
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_REPO}/contents/overlay.py?ref=main",
+            headers=headers,
+        )
+        with _proxy_then_direct_urlopen(req, timeout=10) as resp:
+            cobj = json.load(resp)
+        remote_blob_sha = str(cobj.get("sha") or "").strip()
+        if cobj.get("download_url"):
+            raw_url = str(cobj["download_url"])
+    except Exception as exc:
+        _log(f"检查源码版本失败 {exc.__class__.__name__}: {exc}")
+        raise
+
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_REPO}/commits/main",
+            headers=headers,
+        )
+        with _proxy_then_direct_urlopen(req, timeout=10) as resp:
+            cm = json.load(resp)
+        sha8 = str(cm.get("sha") or "")[:7]
+        msg = (str((cm.get("commit") or {}).get("message") or "").splitlines() or [""])[0]
+        dt = str(((cm.get("commit") or {}).get("committer") or {}).get("date") or "")[:10]
+        commit_line = f"main · {sha8}（{dt}）\n{msg}"
+    except Exception:
+        pass
+
+    tag = info["release_tag"]
+    has_new_rel = bool(tag) and (_parse_ver(tag) > _parse_ver(APP_VERSION))
+    has_new_blob = bool(remote_blob_sha) and (remote_blob_sha != local_sha)
+    info["has_update"] = has_new_rel or has_new_blob
+    info["download_url"] = raw_url
+    if has_new_blob and commit_line:
+        info["latest_label"] = commit_line.splitlines()[0]
+    elif tag:
+        info["latest_label"] = tag
+    note_parts = [p for p in (commit_line, info["release_notes"]) if p]
+    info["notes"] = "\n\n".join(note_parts) if note_parts else "已连接 GitHub，暂无更多说明。"
+    return info
+
+
+def _apply_source_update(
+    download_url: str,
+    target_file: str | None = None,
+    progress_cb=None,
+) -> str:
+    """下载并校验新版 overlay.py，备份旧版后原子替换。"""
+    import py_compile
+
+    target = target_file or os.path.abspath(__file__)
+    tmp_path = target + ".new"
+    req = urllib.request.Request(download_url, headers={"User-Agent": "CaptiNote-Updater"})
+    if progress_cb:
+        progress_cb(20)
+    with _proxy_then_direct_urlopen(req, timeout=30) as resp:
+        data = resp.read()
+    if progress_cb:
+        progress_cb(60)
+    text = data.decode("utf-8")
+    if len(text.strip()) < 1000:
+        raise ValueError("下载的文件内容异常（过短）")
+    with open(tmp_path, "wb") as f:
+        f.write(data)
+    try:
+        py_compile.compile(tmp_path, doraise=True)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+    if progress_cb:
+        progress_cb(85)
+    bdir = os.path.join(os.path.dirname(target), "backups")
+    os.makedirs(bdir, exist_ok=True)
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = os.path.join(bdir, f"overlay_pre_update_{ts}.py")
+    shutil.copy2(target, bak)
+    os.replace(tmp_path, target)
+    if progress_cb:
+        progress_cb(100)
+    _log(f"源码更新成功，旧版已备份至 {bak}")
+    return bak
+
+
+def _apply_portable_update(zip_url: str, progress_cb=None) -> str:
+    """下载便携版 zip 并生成独立更新脚本（保留配置/录音/模型/词表）。"""
+    import zipfile
+
+    bdir = os.path.join(ROOT, "backups")
+    os.makedirs(bdir, exist_ok=True)
+    zpath = os.path.join(bdir, "update_pkg.zip")
+    req = urllib.request.Request(zip_url, headers={"User-Agent": "CaptiNote-Updater"})
+    if progress_cb:
+        progress_cb(15)
+    with _proxy_then_direct_urlopen(req, timeout=120) as resp:
+        total = int(resp.headers.get("Content-Length") or 0)
+        got = 0
+        with open(zpath, "wb") as f:
+            while True:
+                ch = resp.read(65536)
+                if not ch:
+                    break
+                f.write(ch)
+                got += len(ch)
+                if progress_cb and total > 0:
+                    progress_cb(15 + int(70 * got / total))
+    stage = os.path.join(bdir, "_update_stage")
+    if os.path.isdir(stage):
+        shutil.rmtree(stage, ignore_errors=True)
+    os.makedirs(stage, exist_ok=True)
+    with zipfile.ZipFile(zpath, "r") as zf:
+        zf.extractall(stage)
+    # 如果压缩包多套了一层目录，自动下钻
+    entries = os.listdir(stage)
+    src_root = stage
+    if len(entries) == 1 and os.path.isdir(os.path.join(stage, entries[0])):
+        src_root = os.path.join(stage, entries[0])
+    cmd_path = os.path.join(bdir, "apply_update.cmd")
+    exe_path = sys.executable
+    with open(cmd_path, "w", encoding="gbk", errors="ignore") as f:
+        f.write(
+            "@echo off\r\n"
+            "timeout /t 2 /nobreak >nul\r\n"
+            f'robocopy "{src_root}" "{ROOT}" /E '
+            "/XF config.json glossary.json ui_state.json "
+            "/XD recordings models logs backups >nul\r\n"
+            f'start "" "{exe_path}"\r\n'
+        )
+    if progress_cb:
+        progress_cb(100)
+    _log(f"便携版更新包已就绪：{cmd_path}")
+    return cmd_path
+
+
+class UpdateDialog(QDialog):
+    """检查更新与一键更新弹窗（兼容源码模式与便携版 exe）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("检查更新")
+        self.resize(480, 340)
+        self.setWindowIcon(QIcon(os.path.join(ROOT, "app.png")))
+        self.setStyleSheet(
+            "QDialog { background: #F5F7FA; }"
+            "#ucard { background: #FFFFFF; border: 1px solid #E6EAF0; border-radius: 12px; }"
+            "QLabel { color: #1F2937; font-size: 13px; background: transparent; }"
+            "#utitle { font-size: 16px; font-weight: 700; color: #111827; }"
+            "#ubadge { background: #EFF6FF; color: #1D4ED8; border-radius: 9px; "
+            "padding: 2px 10px; font-size: 11px; font-weight: 600; }"
+            "QPlainTextEdit { background: #F9FAFB; border: 1px solid #E5E7EB; "
+            "border-radius: 8px; padding: 8px 10px; color: #374151; font-size: 12px; }"
+            "QProgressBar { border: 1px solid #E5E7EB; border-radius: 6px; "
+            "background: #F3F4F6; height: 8px; text-align: center; font-size: 10px; }"
+            "QProgressBar::chunk { background: #2563EB; border-radius: 5px; }"
+            "QPushButton { background: #FFFFFF; color: #374151; border: 1px solid #D1D5DB; "
+            "border-radius: 8px; padding: 6px 14px; font-size: 13px; }"
+            "QPushButton:hover { background: #F9FAFB; }"
+            "QPushButton:disabled { color: #9CA3AF; background: #F3F4F6; }"
+            "#btn_up { background: #2563EB; color: #FFFFFF; border: none; font-weight: 600; }"
+            "#btn_up:hover { background: #1D4ED8; }"
+            "#btn_up:disabled { background: #BFDBFE; color: #EFF6FF; }"
+        )
+        self._info: dict | None = None
+        self._q: queue.Queue = queue.Queue()
+        self._busy = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        card = QFrame()
+        card.setObjectName("ucard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
+
+        hrow = QHBoxLayout()
+        t = QLabel("检查更新")
+        t.setObjectName("utitle")
+        mode_lbl = "便携版" if getattr(sys, "frozen", False) else "源码模式"
+        badge = QLabel(f"当前 v{APP_VERSION} · {mode_lbl}")
+        badge.setObjectName("ubadge")
+        hrow.addWidget(t)
+        hrow.addStretch(1)
+        hrow.addWidget(badge)
+        lay.addLayout(hrow)
+
+        self.lab_status = QLabel("正在连接 GitHub 检查更新…")
+        self.lab_status.setWordWrap(True)
+        lay.addWidget(self.lab_status)
+
+        self.txt_notes = QPlainTextEdit()
+        self.txt_notes.setReadOnly(True)
+        self.txt_notes.setPlaceholderText("更新说明将显示在这里…")
+        lay.addWidget(self.txt_notes, 1)
+
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 100)
+        self.pbar.setTextVisible(False)
+        self.pbar.setVisible(False)
+        lay.addWidget(self.pbar)
+
+        brow = QHBoxLayout()
+        brow.setSpacing(8)
+        self.btn_recheck = QPushButton("重新检查")
+        self.btn_open = QPushButton("打开 GitHub")
+        self.btn_update = QPushButton("立即更新")
+        self.btn_update.setObjectName("btn_up")
+        self.btn_update.setEnabled(False)
+        self.btn_close = QPushButton("关闭")
+        for b in (self.btn_recheck, self.btn_open, self.btn_update, self.btn_close):
+            b.setCursor(Qt.PointingHandCursor)
+        brow.addWidget(self.btn_recheck)
+        brow.addWidget(self.btn_open)
+        brow.addStretch(1)
+        brow.addWidget(self.btn_update)
+        brow.addWidget(self.btn_close)
+        lay.addLayout(brow)
+        outer.addWidget(card)
+
+        self.btn_recheck.clicked.connect(self.start_check)
+        self.btn_open.clicked.connect(self._open_github)
+        self.btn_update.clicked.connect(self._start_update)
+        self.btn_close.clicked.connect(self.reject)
+
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start(120)
+        QTimer.singleShot(80, self.start_check)
+
+    def _open_github(self):
+        import webbrowser
+
+        url = (self._info or {}).get("release_url") or f"https://github.com/{GITHUB_REPO}/releases"
+        webbrowser.open(url)
+
+    def start_check(self):
+        if self._busy:
+            return
+        self._busy = True
+        self.btn_recheck.setEnabled(False)
+        self.btn_update.setEnabled(False)
+        self.pbar.setVisible(False)
+        self.lab_status.setText("正在连接 GitHub 检查更新…")
+
+        def _work():
+            try:
+                info = _check_update_info()
+                self._q.put(("check_ok", info))
+            except Exception as exc:
+                self._q.put(("check_err", f"{exc.__class__.__name__}: {exc}"))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _apply_info(self, info: dict):
+        self._info = info
+        self.txt_notes.setPlainText(info.get("notes") or "暂无更新说明。")
+        if info.get("has_update"):
+            self.lab_status.setText(
+                f"发现新版本：{info.get('latest_label') or '可用更新'}（点击「立即更新」会自动备份旧版）"
+            )
+            self.btn_update.setEnabled(bool(info.get("download_url")))
+        else:
+            self.lab_status.setText("当前已是最新版本，无需更新。")
+            self.btn_update.setEnabled(False)
+
+    def _start_update(self):
+        if self._busy or not self._info or not self._info.get("download_url"):
+            return
+        self._busy = True
+        self.btn_recheck.setEnabled(False)
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("更新中…")
+        self.pbar.setValue(5)
+        self.pbar.setVisible(True)
+        self.lab_status.setText("正在下载并校验更新…")
+        info = self._info
+
+        def _work():
+            try:
+                cb = lambda v: self._q.put(("prog", int(v)))
+                if info.get("mode") == "portable":
+                    res = _apply_portable_update(info["download_url"], progress_cb=cb)
+                else:
+                    res = _apply_source_update(info["download_url"], progress_cb=cb)
+                self._q.put(("upd_ok", (info.get("mode"), res)))
+            except Exception as exc:
+                self._q.put(("upd_err", f"{exc.__class__.__name__}: {exc}"))
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _poll(self):
+        while not self._q.empty():
+            tag, payload = self._q.get()
+            if tag == "check_ok":
+                self._busy = False
+                self.btn_recheck.setEnabled(True)
+                self._apply_info(payload)
+            elif tag == "check_err":
+                self._busy = False
+                self.btn_recheck.setEnabled(True)
+                self.btn_update.setEnabled(False)
+                self.lab_status.setText(f"检查失败：{payload}")
+            elif tag == "prog":
+                self.pbar.setValue(payload)
+            elif tag == "upd_err":
+                self._busy = False
+                self.btn_recheck.setEnabled(True)
+                self.btn_update.setEnabled(True)
+                self.btn_update.setText("立即更新")
+                self.pbar.setVisible(False)
+                self.lab_status.setText(f"更新失败：{payload}")
+            elif tag == "upd_ok":
+                self._busy = False
+                mode, res = payload
+                self.btn_update.setText("已完成")
+                self.lab_status.setText("更新已就绪，重启 CaptiNote 即可生效。")
+                if _ask(self, "更新完成", "已备份旧版并完成更新，现在重启 CaptiNote 生效吗？", "立即重启", "稍后"):
+                    par = self.parent()
+                    if par is not None and hasattr(par, "_save_geometry"):
+                        try:
+                            par._save_geometry()
+                        except Exception:
+                            pass
+                    _release_single_instance()
+                    if mode == "portable":
+                        import subprocess
+
+                        subprocess.Popen(["cmd", "/c", res], creationflags=0x08000000)
+                        QApplication.quit()
+                    else:
+                        os.execl(sys.executable, sys.executable, *sys.argv)
+
+
 class SettingsDialog(QDialog):
     TR_LABELS = ["DeepSeek（用 key，质量最好）", "MyMemory（免费，不用 key）",
                  "本地翻译（不用 key，离线）", "不翻译，只出英文"]
@@ -2804,7 +3205,7 @@ class SettingsDialog(QDialog):
                 nb.setChecked(True)
 
         sbl.addStretch(1)
-        sb_foot = QLabel("本地优先 · 隐私安全")
+        sb_foot = QLabel(f"v{APP_VERSION} · 本地优先")
         sb_foot.setObjectName("brand_sub")
         sbl.addWidget(sb_foot)
         root.addWidget(sidebar)
@@ -3232,6 +3633,13 @@ class SettingsDialog(QDialog):
         fl = QHBoxLayout(footer)
         fl.setContentsMargins(20, 12, 20, 12)
         fl.setSpacing(8)
+        b_upd = QPushButton("检查更新")
+        b_upd.setObjectName("btn_ghost")
+        b_upd.setFixedHeight(32)
+        b_upd.setMinimumWidth(84)
+        b_upd.setCursor(Qt.PointingHandCursor)
+        b_upd.clicked.connect(lambda: UpdateDialog(self).exec())
+        fl.addWidget(b_upd)
         fl.addStretch(1)
         b_cancel = QPushButton("取消")
         b_cancel.setObjectName("btn_ghost")
@@ -5463,6 +5871,7 @@ def main() -> int:
     menu.addSeparator()
     act_through = menu.addAction("鼠标穿透")
     act_settings = menu.addAction("偏好设置…")
+    act_update = menu.addAction("检查更新…")
     act_through.setCheckable(True)
     menu.addSeparator()
     act_quit = menu.addAction("退出 CaptiNote")
@@ -5480,6 +5889,7 @@ def main() -> int:
     act_toggle.triggered.connect(lambda: win.setVisible(not win.isVisible()))
     act_pause.triggered.connect(_toggle_rec)
     act_settings.triggered.connect(open_settings)
+    act_update.triggered.connect(lambda: _modal(UpdateDialog(win)))
     act_folder.triggered.connect(
         lambda: os.startfile(holder["dir"] or os.path.join(ROOT, "recordings"))
     )
