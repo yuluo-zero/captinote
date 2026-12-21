@@ -587,12 +587,13 @@ class SessionTopicTracker:
 
     def observe(self, en: str, zh: str = ""):
         en = (en or "").strip()
-        if not en:
+        zh = (zh or "").strip()
+        if not en and not zh:
             return
         with self._lock:
             if not self.enabled or not self.key:
                 return
-            self._utterances.append((en, (zh or "").strip()))
+            self._utterances.append((en, zh))
             if len(self._utterances) > 40:
                 self._utterances = self._utterances[-40:]
             if (
@@ -680,7 +681,7 @@ class SessionTopicTracker:
             catalog_lines.append(f"- {nm}: {preview}")
         catalog_txt = "\n".join(catalog_lines) if catalog_lines else "（暂无已存课程）"
         lines_txt = "\n".join(
-            f"- EN: {en}" + (f" | ZH: {zh}" if zh else "")
+            (f"- EN: {en} | ZH: {zh}" if (en and zh) else (f"- EN: {en}" if en else f"- ZH: {zh}"))
             for en, zh in utterances[-12:]
         )
         prev_block = ""
@@ -819,13 +820,15 @@ class VadSegmenter:
 
     def __init__(self, silence_ms=None, max_ms=None, pre_roll_ms=300, pace: str | None = None):
         _cfg = _load_config()
-        eff_pace = pace or _cfg.get("vad_pace") or ("fast" if _cfg.get("language") == "zh" else "balanced")
+        explicit_pace = pace or _cfg.get("vad_pace")
+        eff_pace = explicit_pace or ("fast" if _cfg.get("language") == "zh" else "balanced")
         preset = VAD_PRESETS.get(eff_pace, VAD_PRESETS["balanced"])
+        use_preset = bool(explicit_pace)
         if silence_ms is None:
-            silence_ms = int(preset["silence_ms"] if pace is not None else _cfg.get("seg_silence_ms", preset["silence_ms"]))
+            silence_ms = int(preset["silence_ms"] if use_preset else _cfg.get("seg_silence_ms", preset["silence_ms"]))
         if max_ms is None:
-            max_ms = int(float(preset["max_s"] if pace is not None else _cfg.get("seg_max_s", preset["max_s"])) * 1000)
-        self.min_n = int(float(preset["min_s"] if pace is not None else _cfg.get("seg_min_s", preset["min_s"])) * SR)
+            max_ms = int(float(preset["max_s"] if use_preset else _cfg.get("seg_max_s", preset["max_s"])) * 1000)
+        self.min_n = int(float(preset["min_s"] if use_preset else _cfg.get("seg_min_s", preset["min_s"])) * SR)
         from faster_whisper.vad import get_vad_model
 
         self.model = get_vad_model()
@@ -835,7 +838,7 @@ class VadSegmenter:
         self.pre_n = SR * pre_roll_ms // 1000
         self.silence_n = SR * silence_ms // 1000
         self.max_n = SR * max_ms // 1000
-        hard_s = preset["hard_max_s"] if pace is not None else _cfg.get("seg_hard_max_s", preset["hard_max_s"])
+        hard_s = preset["hard_max_s"] if use_preset else _cfg.get("seg_hard_max_s", preset["hard_max_s"])
         self.hard_max_n = max(self.max_n, int(float(hard_s) * SR))
         self.speaking = False
         self.seg: list[np.ndarray] = []
@@ -1077,53 +1080,68 @@ def _download_file_resumable(
     part = dst + ".part"
     last_exc: Exception | None = None
     for url, use_env in urls_and_env:
-        try:
-            s = requests.Session()
-            s.trust_env = use_env
-            existing = os.path.getsize(part) if os.path.isfile(part) else 0
-            headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
-            with s.get(url, headers=headers, stream=True, timeout=(10, 30), allow_redirects=True) as r:
-                if r.status_code == 416 and existing > 0:
-                    os.replace(part, dst)
-                    return existing
-                if r.status_code not in (200, 206):
-                    raise RuntimeError(f"HTTP {r.status_code}")
-                resume = (r.status_code == 206 and existing > 0)
-                mode = "ab" if resume else "wb"
-                start = existing if resume else 0
-                expected = None
-                if resume:
-                    cr = r.headers.get("Content-Range", "")
-                    if "/" in cr:
-                        tot_s = cr.rsplit("/", 1)[-1].strip()
-                        if tot_s.isdigit():
-                            expected = int(tot_s)
-                if expected is None:
-                    cl = r.headers.get("Content-Length", "").strip()
-                    if cl.isdigit():
-                        expected = start + int(cl)
-                written = start
-                last_ui = 0.0
-                with open(part, mode) as f:
-                    for chunk in r.iter_content(chunk_size=256 * 1024):
-                        if not chunk:
+        for _retry in range(2):
+            try:
+                with requests.Session() as s:
+                    s.trust_env = use_env
+                    existing = os.path.getsize(part) if os.path.isfile(part) else 0
+                    headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
+                    with s.get(url, headers=headers, stream=True, timeout=(10, 30), allow_redirects=True) as r:
+                        if r.status_code == 416 and existing > 0:
+                            cr = r.headers.get("Content-Range", "")
+                            remote_total = None
+                            if "/" in cr:
+                                tot_s = cr.rsplit("/", 1)[-1].strip()
+                                if tot_s.isdigit():
+                                    remote_total = int(tot_s)
+                            if remote_total is not None and existing == remote_total:
+                                os.replace(part, dst)
+                                return existing
+                            _log(f"断点续传范围异常 {existing}/{remote_total}，删除 .part 重下")
+                            try:
+                                os.remove(part)
+                            except OSError:
+                                pass
                             continue
-                        f.write(chunk)
-                        written += len(chunk)
-                        now = time.time()
-                        if now - last_ui >= 0.3:
-                            last_ui = now
-                            done_mb = (prev_bytes + written) / (1024 * 1024)
-                            tot_b = max(total_est_bytes, prev_bytes + (expected or written))
-                            tot_mb = max(1.0, tot_b / (1024 * 1024))
-                            _MODEL_DL_STATUS["text"] = f"首次下载 {label}（{done_mb:.0f} / {tot_mb:.0f} MB）…"
-                if written <= 0 or (expected is not None and written != expected):
-                    raise RuntimeError(f"大小不完整 {written}/{expected}")
-                os.replace(part, dst)
-                return written
-        except Exception as exc:
-            last_exc = exc
-            _log(f"下载重试 {os.path.basename(dst)} ({'代理' if use_env else '直连'}): {exc.__class__.__name__}: {exc}")
+                        if r.status_code not in (200, 206):
+                            raise RuntimeError(f"HTTP {r.status_code}")
+                        resume = (r.status_code == 206 and existing > 0)
+                        mode = "ab" if resume else "wb"
+                        start = existing if resume else 0
+                        expected = None
+                        if resume:
+                            cr = r.headers.get("Content-Range", "")
+                            if "/" in cr:
+                                tot_s = cr.rsplit("/", 1)[-1].strip()
+                                if tot_s.isdigit():
+                                    expected = int(tot_s)
+                        if expected is None:
+                            cl = r.headers.get("Content-Length", "").strip()
+                            if cl.isdigit():
+                                expected = start + int(cl)
+                        written = start
+                        last_ui = 0.0
+                        with open(part, mode) as f:
+                            for chunk in r.iter_content(chunk_size=256 * 1024):
+                                if not chunk:
+                                    continue
+                                f.write(chunk)
+                                written += len(chunk)
+                                now = time.time()
+                                if now - last_ui >= 0.3:
+                                    last_ui = now
+                                    done_mb = (prev_bytes + written) / (1024 * 1024)
+                                    tot_b = max(total_est_bytes, prev_bytes + (expected or written))
+                                    tot_mb = max(1.0, tot_b / (1024 * 1024))
+                                    _MODEL_DL_STATUS["text"] = f"首次下载 {label}（{done_mb:.0f} / {tot_mb:.0f} MB）…"
+                        if written <= 0 or (expected is not None and written != expected):
+                            raise RuntimeError(f"大小不完整 {written}/{expected}")
+                        os.replace(part, dst)
+                        return written
+            except Exception as exc:
+                last_exc = exc
+                _log(f"下载重试 {os.path.basename(dst)} ({'代理' if use_env else '直连'}): {exc.__class__.__name__}: {exc}")
+                break
     raise last_exc or RuntimeError(f"下载失败: {os.path.basename(dst)}")
 
 
@@ -1529,19 +1547,23 @@ class TranslatorWorker:
         self.jobs: queue.Queue = queue.Queue()
         self.history: list[tuple[str, str]] = []
         self.on_text = None
+        self.on_entry = None
         threading.Thread(target=self._work, daemon=True).start()
 
-    def submit(self, text: str):
+    def submit(self, text: str, entry_id: int = 0) -> bool:
+        item = (text, int(entry_id or 0))
         if self.latest_only:
             while True:
                 try:
                     self.jobs.get_nowait()
                 except queue.Empty:
                     break
-            self.jobs.put(text)
-            return
+            self.jobs.put(item)
+            return True
         if self.jobs.qsize() < self.max_queue:
-            self.jobs.put(text)
+            self.jobs.put(item)
+            return True
+        return False
 
     def reload(self, factory):
         self.factory = factory
@@ -1558,10 +1580,20 @@ class TranslatorWorker:
         self._load()
         self.ready.set()
         while True:
-            text = self.jobs.get()
+            item = self.jobs.get()
+            if isinstance(item, tuple):
+                text, eid = item
+            else:
+                text, eid = item, 0
+
+            def _emit(o: str, t: str, _eid: int = eid):
+                if self.on_entry is not None:
+                    self.on_entry(o, t, _eid)
+                elif self.on_text is not None:
+                    self.on_text(o, t)
+
             if self.tr is None:
-                if self.on_text:
-                    self.on_text(text, f"[翻译不可用] {self.error or ''}")
+                _emit(text, f"[翻译不可用] {self.error or ''}")
                 continue
             ctx = " | ".join(f"{e} → {z}" for e, z in self.history[-6:])
             fixed, out, last_err = text, "", ""
@@ -1620,12 +1652,11 @@ class TranslatorWorker:
                 self.history.append((fixed, out))
                 if len(self.history) > 12:
                     self.history.pop(0)
-                if self.on_text:
-                    self.on_text(fixed, out)
-            elif out and self.on_text:
-                self.on_text(fixed, out)
-            elif (not out) and (not self.allow_fallback) and self.on_text:
-                self.on_text(fixed, "")
+                _emit(fixed, out)
+            elif out:
+                _emit(fixed, out)
+            elif (not out) and (not self.allow_fallback):
+                _emit(fixed, "")
 
 
 class FadeOut(QWidget):
@@ -2078,7 +2109,7 @@ def _mmss(stamp: str) -> int:
 # --------------------------------------------------------------------------- #
 class Bridge(QObject):
     asr_done = Signal(str)
-    mt_done = Signal(str, str)
+    mt_done = Signal(str, str, int)
     zh_raw = Signal(str)
     quit_now = Signal()
     shot = Signal()
@@ -3134,6 +3165,16 @@ def _apply_source_update(
     return bak
 
 
+def _safe_extract_zip(zf, stage: str) -> None:
+    """校验压缩包成员路径防止 Zip-Slip 穿越后再解压。"""
+    stage_real = os.path.realpath(stage)
+    for info in zf.infolist():
+        dest = os.path.realpath(os.path.join(stage_real, info.filename))
+        if os.path.commonpath([stage_real, dest]) != stage_real:
+            raise ValueError(f"不安全的压缩包路径: {info.filename}")
+    zf.extractall(stage)
+
+
 def _apply_portable_update(zip_url: str, progress_cb=None) -> str:
     """下载便携版 zip 并生成独立更新脚本（保留配置/录音/模型/词表）。"""
     import zipfile
@@ -3161,7 +3202,7 @@ def _apply_portable_update(zip_url: str, progress_cb=None) -> str:
         shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage, exist_ok=True)
     with zipfile.ZipFile(zpath, "r") as zf:
-        zf.extractall(stage)
+        _safe_extract_zip(zf, stage)
     # 如果压缩包多套了一层目录，自动下钻
     entries = os.listdir(stage)
     src_root = stage
@@ -3169,14 +3210,20 @@ def _apply_portable_update(zip_url: str, progress_cb=None) -> str:
         src_root = os.path.join(stage, entries[0])
     cmd_path = os.path.join(bdir, "apply_update.cmd")
     exe_path = sys.executable
-    with open(cmd_path, "w", encoding="gbk", errors="ignore") as f:
+    _cmd_esc = lambda p: p.replace("%", "%%")
+    with open(cmd_path, "w", encoding="utf-8") as f:
         f.write(
             "@echo off\r\n"
+            "chcp 65001 >nul\r\n"
             "timeout /t 2 /nobreak >nul\r\n"
-            f'robocopy "{src_root}" "{ROOT}" /E '
+            f'robocopy "{_cmd_esc(src_root)}" "{_cmd_esc(ROOT)}" /E /R:5 /W:1 '
             "/XF config.json glossary.json ui_state.json "
             "/XD recordings models logs backups >nul\r\n"
-            f'start "" "{exe_path}"\r\n'
+            "if %errorlevel% lss 8 (\r\n"
+            f'  rmdir /s /q "{_cmd_esc(stage)}" >nul 2>nul\r\n'
+            f'  del /f /q "{_cmd_esc(zpath)}" >nul 2>nul\r\n'
+            ")\r\n"
+            f'start "" "{_cmd_esc(exe_path)}"\r\n'
         )
     if progress_cb:
         progress_cb(100)
@@ -3380,6 +3427,11 @@ class UpdateDialog(QDialog):
                         QApplication.quit()
                     else:
                         os.execl(sys.executable, sys.executable, *sys.argv)
+
+    def done(self, r: int):
+        if getattr(self, "_timer", None) is not None:
+            self._timer.stop()
+        super().done(r)
 
 
 class SettingsDialog(QDialog):
@@ -5676,7 +5728,7 @@ def main() -> int:
 
     draft_tr.on_text = _on_draft
 
-    state = {"paused": False, "loading": True, "source_lang": _src_lang, "zh_eids": []}
+    state = {"paused": False, "loading": True, "source_lang": _src_lang}
     state["draft_tr"] = draft_tr
     state["draft"] = None
 
@@ -5692,15 +5744,16 @@ def main() -> int:
         if _is_filler_only(text):
             return
         eid = win.show_text("", text)
-        state.setdefault("zh_eids", []).append(eid)
-        tr.submit(text)
+        if not tr.submit(text, entry_id=eid):
+            if session is not None:
+                session.write_line("", text)
+            if state.get("recording"):
+                topic_tracker.observe("", text)
 
-    def _show(o: str, t: str):
+    def _show(o: str, t: str, eid: int = 0):
         if _is_filler_only(o) and _is_filler_only(t):
             return
-        eids = state.get("zh_eids")
-        if eids and state.get("source_lang") == "zh":
-            eid = eids.pop(0)
+        if eid > 0 and state.get("source_lang") == "zh":
             win.update_entry(eid, "", t)
             print(f"ZH(fix): {t}\n", flush=True)
             if session is not None:
@@ -5720,7 +5773,7 @@ def main() -> int:
     bridge.mt_done.connect(_show)
     bridge.quit_now.connect(app.quit)
     rec.on_text = bridge.asr_done.emit
-    tr.on_text = bridge.mt_done.emit
+    tr.on_entry = bridge.mt_done.emit
 
     def _asr_out(text: str):
         if _is_filler_only(text):
@@ -5735,6 +5788,20 @@ def main() -> int:
     def check_ready():
         if state["loading"] and rec.ready:
             state["loading"] = False
+            if rec.sv is None and isinstance(state.get("draft"), SenseVoiceDraftStreamer):
+                try:
+                    state["draft"].close()
+                except Exception:
+                    pass
+                state["draft"] = None
+                if _has_sherpa_model("stream-zip-bi"):
+                    try:
+                        ds = DraftStreamer(source_lang="zh")
+                        ds.on_draft = _submit_draft
+                        state["draft"] = ds
+                    except Exception:
+                        state["draft"] = None
+                _log("SenseVoice 未就绪，中文草稿已回退")
             if not state.get("recording"):
                 if rec.engine == "sensevoice":
                     label = "SenseVoice 中文"
@@ -5813,7 +5880,7 @@ def main() -> int:
 
     seg_holder = {"seg": Segmenter()}
     try:
-        seg_holder["seg"] = VadSegmenter()
+        seg_holder["seg"] = VadSegmenter(pace=cfg.get("vad_pace"))
     except Exception:
         pass
 
@@ -6228,8 +6295,19 @@ def main() -> int:
         """模型没加载完时，把下载/加载进度显示出来，别让人以为卡死。"""
         dl_txt = _MODEL_DL_STATUS.get("text", "")
         if dl_txt:
+            state["was_dl"] = True
             win.set_status(dl_txt, "#fbbf24")
             return
+        if state.get("was_dl"):
+            state["was_dl"] = False
+            if state.get("recording"):
+                if state.get("paused"):
+                    win.set_status("已暂停（麦克风已释放）", "#fbbf24")
+                else:
+                    src = "系统声音" if _load_config().get("audio_source") == "system" else "麦克风"
+                    win.set_status(f"正在录音 · {src}", "#f87171")
+            elif rec.ready:
+                win.set_status("准备就绪 · 点「开始」", "#94a3b8")
         loaded = rec.ready
         if loaded:
             if not state.get("model_ready"):
