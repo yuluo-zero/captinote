@@ -114,7 +114,7 @@ BLOCK = 1600  # 100 ms
 
 EDGE = 9           # 边缘感应宽度
 MIN_W, MIN_H = 340, 220
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.2.1"
 GITHUB_REPO = "yuluo-zero/captinote"
 
 # 提示词会被 Whisper 漏进输出（听不清时拿它填空），所以这里不塞术语表。
